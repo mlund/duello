@@ -89,7 +89,7 @@ struct Slot {
 /// Every binding in order: the table's words and energy chunks, the state a
 /// frame reads back, the uniforms, then a scripted run's script and trace.
 /// Both the WGSL declarations and the pipeline layout come from this list.
-fn slots(chunks: u32, mode: Mode) -> Vec<Slot> {
+fn slots(chunks: u32, pair_cache: bool, mode: Mode) -> Vec<Slot> {
     let slot = |name: String, ty, kind| Slot { name, ty, kind };
     let mut s = vec![slot("words".into(), "array<u32>", Binding::Read)];
     s.extend((0..chunks).map(|c| slot(format!("energies_{c}"), "array<u32>", Binding::Read)));
@@ -97,9 +97,11 @@ fn slots(chunks: u32, mode: Mode) -> Vec<Slot> {
         slot("poses".into(), "array<vec4<f32>>", Binding::ReadWrite),
         slot("images".into(), "array<i32>", Binding::ReadWrite),
         slot("counters".into(), "array<u32>", Binding::ReadWrite),
-        slot("pair_cache".into(), "array<f32>", Binding::ReadWrite),
-        slot("params".into(), "Params", Binding::Uniform),
     ]);
+    if pair_cache {
+        s.push(slot("pair_cache".into(), "array<f32>", Binding::ReadWrite));
+    }
+    s.push(slot("params".into(), "Params", Binding::Uniform));
     match mode {
         Mode::Sampling => {}
         #[cfg(test)]
@@ -147,7 +149,12 @@ pub(super) fn source(chunks: u32, pair_cache: bool, mode: Mode, entry: Entry) ->
          const COUNTER_WORDS: u32 = {COUNTER_WORDS}u;\nconst STEP_SLOT: u32 = {STEP_SLOT}u;\n\
          const STEP_SCALE: f32 = {STEP_SCALE:?};\n{PARAMS}"
     );
-    for (i, slot) in slots(chunks, mode).iter().enumerate() {
+    if !pair_cache {
+        // Never touched (PAIR_CACHE guards every use), but must resolve;
+        // private, so it costs no binding.
+        out += "var<private> pair_cache: array<f32, 1>;\n";
+    }
+    for (i, slot) in slots(chunks, pair_cache, mode).iter().enumerate() {
         let space = match slot.kind {
             Binding::Read => "var<storage, read>",
             Binding::ReadWrite => "var<storage, read_write>",
@@ -185,8 +192,11 @@ fn energy_accessor(chunks: u32) -> String {
 }
 
 /// Binding kinds in the order `source` declares them.
-pub(super) fn bindings(chunks: u32, mode: Mode) -> Vec<Binding> {
-    slots(chunks, mode).into_iter().map(|s| s.kind).collect()
+pub(super) fn bindings(chunks: u32, pair_cache: bool, mode: Mode) -> Vec<Binding> {
+    slots(chunks, pair_cache, mode)
+        .into_iter()
+        .map(|s| s.kind)
+        .collect()
 }
 
 #[cfg(test)]
@@ -413,11 +423,14 @@ mod layout_tests {
     #[test]
     fn budget_counts_the_declared_storage_bindings() {
         for chunks in 1..4 {
-            let storage = bindings(chunks, Mode::Sampling)
-                .iter()
-                .filter(|b| !matches!(b, Binding::Uniform))
-                .count();
-            assert_eq!(storage as u32, OTHER_STORAGE_BINDINGS + chunks);
+            for cache in [false, true] {
+                let storage = bindings(chunks, cache, Mode::Sampling)
+                    .iter()
+                    .filter(|b| !matches!(b, Binding::Uniform))
+                    .count();
+                let expected = OTHER_STORAGE_BINDINGS + chunks + u32::from(cache);
+                assert_eq!(storage as u32, expected);
+            }
         }
     }
 }

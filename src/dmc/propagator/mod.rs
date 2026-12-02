@@ -63,7 +63,7 @@ pub(super) struct Propagator {
     trace: Option<wgpu::Buffer>,
     /// Current pair energies, and the pass that recomputes them, for tests.
     #[cfg(test)]
-    cache: wgpu::Buffer,
+    cache: Option<wgpu::Buffer>,
     #[cfg(test)]
     audit: wgpu::ComputePipeline,
     copies: usize,
@@ -487,7 +487,7 @@ struct Kernel {
     state: [wgpu::Buffer; 3],
     /// The bind group keeps it alive; tests read it back.
     #[cfg(test)]
-    cache: wgpu::Buffer,
+    cache: Option<wgpu::Buffer>,
 }
 
 impl Kernel {
@@ -502,8 +502,8 @@ impl Kernel {
         mode: Mode,
         extra: &[&wgpu::Buffer],
     ) -> Self {
-        let bindings = kernel::bindings(layout.energy_chunks, mode);
         let cached = layout.pair_cache_bytes > 0;
+        let bindings = kernel::bindings(layout.energy_chunks, cached, mode);
         let compile = |label, entry| {
             gpu.pipeline(
                 label,
@@ -520,19 +520,20 @@ impl Kernel {
             .map(|c| gpu.storage("dmc energies", bytemuck::cast_slice(c)))
             .collect();
         let state = upload_state(gpu, spec.start, spec.copies);
-        // Filled by the start audit before any sweep reads it; a word when
-        // off, as the binding stays declared.
-        let cache = gpu.init_buffer(
-            "dmc pair cache",
-            &vec![0u8; layout.pair_cache_bytes.max(4) as usize],
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        );
+        // Filled by the start audit before any sweep reads it.
+        let cache = cached.then(|| {
+            gpu.init_buffer(
+                "dmc pair cache",
+                &vec![0u8; layout.pair_cache_bytes as usize],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+        });
         let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let params = gpu.init_buffer("dmc params", bytemuck::bytes_of(&params), usage);
         let mut bound: Vec<&wgpu::Buffer> = vec![&words];
         bound.extend(&chunks);
         bound.extend(&state);
-        bound.push(&cache);
+        bound.extend(&cache);
         bound.push(&params);
         bound.extend(extra);
         let group = gpu.bind_group(&bind_layout, &bound);
@@ -1333,6 +1334,16 @@ pub(crate) mod tests {
         small.max_storage_buffer_binding_size = 4 * n_energies.div_ceil(3);
         assert!(one.iter().map(|f| f.accepted).sum::<u64>() > 50);
         assert_eq!(bits(&one), bits(&run(&small, false)));
+        // Bindings for exactly those chunks: the cache gives way, f32 stays.
+        let tight = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: budget::OTHER_STORAGE_BINDINGS + 3,
+            ..small.clone()
+        };
+        let p = build_with(&gpu, &energy, &start, 4, 9, &tight, (false, true));
+        assert_eq!(p.layout.energy_chunks, 3);
+        assert_eq!(p.layout.precision, Precision::F32);
+        assert_eq!(p.layout.pair_cache_bytes, 0);
+        assert_eq!(bits(&one), bits(&run(&tight, false)));
         // f16 energies: same acceptances for the most part, no overlaps.
         let half = run(&gpu.device.limits(), true);
         assert!(half.iter().all(|f| f.old_overlaps == 0));
@@ -1342,7 +1353,8 @@ pub(crate) mod tests {
         /// Each copy's cached N×N pair energies, as bits.
         fn cached_pairs(&self) -> Vec<Vec<u32>> {
             let n = self.params.n_bodies as usize;
-            let bytes = pollster::block_on(self.gpu.read_buffers(&[&self.cache])).unwrap();
+            let bytes =
+                pollster::block_on(self.gpu.read_buffers(&[self.cache.as_ref().unwrap()])).unwrap();
             let words: &[u32] = bytemuck::cast_slice(&bytes);
             words
                 .chunks(n * (n + 1))

@@ -66,9 +66,9 @@ pub(super) const WORKGROUP_SIZE: u32 = 128;
 /// workgroup variables). vec3 aligns to 16 bytes, and a backend may pad
 /// each scalar too, so each trial variable counts as 16.
 const WORKGROUP_STORAGE_BYTES: u32 = 2 * WORKGROUP_SIZE * 4 + 6 * 16;
-/// Bindings besides the energy chunks: words, poses, images, counters,
-/// pair cache.
-pub(super) const OTHER_STORAGE_BINDINGS: u32 = 5;
+/// Bindings besides the energy chunks and the optional pair cache: words,
+/// poses, images, counters.
+pub(super) const OTHER_STORAGE_BINDINGS: u32 = 4;
 /// Per body: position and quaternion as two vec4<f32>.
 pub(super) const POSE_BYTES: usize = 32;
 /// Per body: three i32 image counts.
@@ -108,8 +108,9 @@ pub(super) struct Layout {
 }
 
 /// The pipeline for `n_bodies` × `copies` with `table`, in f16 when asked or
-/// when f32 can't fit, with the pair cache when allowed and it fits one
-/// binding; otherwise which limit it breaks.
+/// when f32 can't fit; otherwise which limit it breaks. The pair cache is
+/// only a speedup, so it takes what the table leaves: added when allowed, a
+/// binding is spare and it fits one, never at the table's expense.
 pub(super) fn budget(
     table: TableSize,
     n_bodies: usize,
@@ -125,17 +126,18 @@ pub(super) fn budget(
     let poses_bytes = fits("poses", POSE_BYTES as u64 * state, binding)?;
     let images_bytes = fits("images", IMAGE_BYTES as u64 * state, binding)?;
     let counters_bytes = fits("counters", COUNTER_BYTES * copies as u64, binding)?;
-    // N² per copy: past one binding, a cache-less kernel still runs.
-    let cache = pair_cache_bytes(n_bodies, copies);
-    let pair_cache_bytes = if pair_cache && cache <= binding {
-        cache
-    } else {
-        0
-    };
     let readback = poses_bytes + images_bytes + counters_bytes;
     fits("readback", readback, limits.max_buffer_size)?;
     let chunk_words = binding / 4;
     let (precision, energy_chunks) = energy_layout(table, chunk_words, limits, half)?;
+    let storage_bindings = OTHER_STORAGE_BINDINGS + energy_chunks;
+    let cache = pair_cache_bytes(n_bodies, copies);
+    let spare = storage_bindings < limits.max_storage_buffers_per_shader_stage;
+    let pair_cache_bytes = if pair_cache && spare && cache <= binding {
+        cache
+    } else {
+        0
+    };
     let energy_words = match precision {
         Precision::F32 => table.energies_f32,
         Precision::F16 => table.energies_f32.div_ceil(2),
@@ -146,7 +148,7 @@ pub(super) fn budget(
         precision,
         energy_chunks,
         chunk_words,
-        storage_bindings: OTHER_STORAGE_BINDINGS + energy_chunks,
+        storage_bindings: storage_bindings + u32::from(pair_cache_bytes > 0),
         table_bytes,
         poses_bytes,
         images_bytes,
@@ -309,6 +311,36 @@ mod tests {
         assert_eq!(fits.pair_cache_bytes, pair_cache_bytes(n, copies));
         let over = budget(table, n, copies + 1, &webgpu_defaults(), false, true).unwrap();
         assert_eq!(over.pair_cache_bytes, 0);
+    }
+
+    /// The cache never costs the table a binding: with exactly enough for
+    /// the f32 chunks, the table stays f32 and the cache is left out; one
+    /// more binding and it comes back.
+    #[test]
+    fn pair_cache_takes_only_a_spare_binding() {
+        let table = TableSize {
+            words: 1000,
+            energies_f32: 50_000_000,
+        };
+        let tight = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: OTHER_STORAGE_BINDINGS + 2,
+            ..webgpu_defaults()
+        };
+        let layout = budget(table, 200, 24, &tight, false, true).unwrap();
+        assert_eq!(
+            (layout.precision, layout.energy_chunks),
+            (Precision::F32, 2)
+        );
+        assert_eq!(layout.pair_cache_bytes, 0);
+        assert_eq!(layout.storage_bindings, OTHER_STORAGE_BINDINGS + 2);
+        let roomier = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: OTHER_STORAGE_BINDINGS + 3,
+            ..webgpu_defaults()
+        };
+        let layout = budget(table, 200, 24, &roomier, false, true).unwrap();
+        assert_eq!(layout.precision, Precision::F32);
+        assert_eq!(layout.pair_cache_bytes, pair_cache_bytes(200, 24));
+        assert_eq!(layout.storage_bindings, OTHER_STORAGE_BINDINGS + 3);
     }
 
     /// Every move once, in order, and no dispatch makes one copy evaluate
