@@ -111,7 +111,12 @@ impl GpuContext {
         })
     }
 
-    fn init_buffer(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    pub fn init_buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
         self.device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -278,6 +283,113 @@ impl GpuContext {
         read_staging(&f.staging)
     }
 
+    /// The buffers' contents, concatenated, after all submitted work; an
+    /// error rather than a panic, since browsers can lose the device. Each
+    /// buffer needs `COPY_SRC`.
+    pub async fn read_buffers(&self, buffers: &[&wgpu::Buffer]) -> anyhow::Result<Vec<u8>> {
+        let (submission, bytes) = self.stage(buffers);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        bytes.await
+    }
+
+    /// As [`Self::read_buffers`], but never waits: natively the result
+    /// arrives through [`Self::poll`], in a browser by itself.
+    pub fn read_later(
+        &self,
+        buffers: &[&wgpu::Buffer],
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + 'static {
+        self.stage(buffers).1
+    }
+
+    /// Resolves once everything submitted so far has run; natively only
+    /// through [`Self::poll`]. An error if the device is lost first.
+    pub fn work_done(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + 'static {
+        let (sender, done) = futures_channel::oneshot::channel();
+        self.queue.on_submitted_work_done(move || {
+            let _ = sender.send(());
+        });
+        async move { done.await.map_err(|_| anyhow::anyhow!("the GPU was lost")) }
+    }
+
+    /// Runs callbacks of finished work without waiting for any; an error
+    /// if the device was lost.
+    pub fn poll(&self) -> anyhow::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Poll)?;
+        Ok(())
+    }
+
+    /// Blocks until all submitted work has run, then runs its callbacks;
+    /// for native drivers, which would otherwise poll in a loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_idle(&self) -> anyhow::Result<()> {
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        Ok(())
+    }
+
+    /// Copies `buffers` into one staging buffer and requests its mapping.
+    fn stage(
+        &self,
+        buffers: &[&wgpu::Buffer],
+    ) -> (
+        wgpu::SubmissionIndex,
+        impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + 'static,
+    ) {
+        let size = buffers.iter().map(|b| b.size()).sum();
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let submission = {
+            let _lock = self.submit_lock.lock().unwrap();
+            self.submit_encoded(|encoder| {
+                let mut offset = 0;
+                for b in buffers {
+                    encoder.copy_buffer_to_buffer(b, 0, &staging, offset, b.size());
+                    offset += b.size();
+                }
+            })
+        };
+        let (sender, mapped) = futures_channel::oneshot::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = sender.send(r);
+        });
+        let bytes = async move {
+            mapped.await??;
+            let bytes = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .to_vec();
+            staging.unmap();
+            Ok(bytes)
+        };
+        (submission, bytes)
+    }
+
+    /// Catches allocation and validation failures from here until
+    /// [`ErrorScopes::pop`], instead of losing the device: WebGPU can't
+    /// report free memory up front.
+    pub fn error_scopes(&self) -> ErrorScopes {
+        let out_of_memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        ErrorScopes {
+            out_of_memory,
+            invalid,
+        }
+    }
+
     fn submit_encoded(
         &self,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
@@ -296,6 +408,30 @@ impl GpuContext {
                 timeout: None,
             })
             .unwrap();
+    }
+}
+
+/// Open error scopes; see [`GpuContext::error_scopes`].
+pub(crate) struct ErrorScopes {
+    out_of_memory: wgpu::ErrorScopeGuard,
+    invalid: wgpu::ErrorScopeGuard,
+}
+
+/// Why work inside [`ErrorScopes`] failed.
+#[derive(Debug)]
+pub(crate) enum ScopeError {
+    OutOfMemory(wgpu::Error),
+    Invalid(wgpu::Error),
+}
+
+impl ErrorScopes {
+    /// Scopes pop in reverse order; out-of-memory wins, as the likelier cause.
+    pub async fn pop(self) -> Result<(), ScopeError> {
+        let invalid = self.invalid.pop().await;
+        if let Some(e) = self.out_of_memory.pop().await {
+            return Err(ScopeError::OutOfMemory(e));
+        }
+        invalid.map_or(Ok(()), |e| Err(ScopeError::Invalid(e)))
     }
 }
 

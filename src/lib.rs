@@ -18,6 +18,7 @@ pub mod backend;
 pub mod bundle;
 #[cfg(feature = "cli")]
 pub mod diffusion;
+pub mod dmc;
 pub mod energy;
 pub mod icoscan;
 pub mod modes;

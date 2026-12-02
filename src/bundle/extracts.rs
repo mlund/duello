@@ -2,6 +2,7 @@
 
 use super::zipio::Entry;
 use crate::archive::{ScanArchive, Session};
+use crate::dmc::DynamicRecord;
 use crate::modes::export::{session_atoms, ModeExport};
 use crate::modes::ModeSpec;
 use crate::nbody::RunRecord;
@@ -66,4 +67,13 @@ pub fn manybody(run: &RunRecord) -> Vec<Entry<'static>> {
             "Energy per body U/N against sweeps",
         ),
     ]
+}
+
+pub fn dynamics(record: &DynamicRecord) -> Entry<'static> {
+    Entry::text(
+        "manybody/diffusion.csv",
+        record.report.to_csv(),
+        "text/csv",
+        "Dynamic MC: MSD, D_eff, its log-log slope, ⟨P₁⟩, ⟨P₂⟩ and Tr Q̃ against lag time, fits as # comments",
+    )
 }

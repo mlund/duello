@@ -494,6 +494,7 @@ impl NBodyRun {
             settings: self.archive_settings.clone(),
             translation: Some(self.steps.0),
             rotation: Some(self.steps.1),
+            dynamics: None,
         }
     }
 

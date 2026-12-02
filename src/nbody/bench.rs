@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn archive() -> Option<ScanArchive> {
+pub(crate) fn archive() -> Option<ScanArchive> {
     let path = std::env::var("DUELLO_BENCH_ARCHIVE").ok()?;
     let bundle = crate::bundle::Bundle::from_zip(&std::fs::read(path).ok()?).unwrap();
     Some(bundle.scan.expect("the benchmark session needs a scan"))
@@ -178,11 +178,11 @@ mod gpu {
     /// PairEnergy does: inverse_orient and lookup, for both orders.
     const KERNEL: &str = "
         @group(0) @binding(0) var<storage, read> words: array<u32>;
-        @group(0) @binding(1) var<storage, read> floats: array<f32>;
+        @group(0) @binding(1) var<storage, read> energies: array<u32>;
         @group(0) @binding(2) var<storage, read_write> out: array<f32>;
         @group(0) @binding(3) var<uniform> params: vec4<f32>; // iterations, beta, rmin, rmax
         fn icotable_word(i: u32) -> u32 { return words[i]; }
-        fn icotable_float(i: u32) -> f32 { return floats[i]; }
+        fn icotable_energy_word(i: u32) -> u32 { return energies[i]; }
         fn next(state: ptr<function, u32>) -> f32 {
             *state = *state * 747796405u + 2891336453u;
             var w = ((*state >> ((*state >> 28u) + 4u)) ^ *state) * 277803737u;
@@ -289,11 +289,11 @@ mod gpu {
             })
         };
         let words = storage(
-            bytemuck::cast_slice(&table.words),
+            bytemuck::cast_slice(table.words()),
             wgpu::BufferUsages::empty(),
         );
-        let floats = storage(
-            bytemuck::cast_slice(&table.floats),
+        let energies = storage(
+            bytemuck::cast_slice(table.energies()),
             wgpu::BufferUsages::empty(),
         );
         let out = storage(
@@ -328,7 +328,7 @@ mod gpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: floats.as_entire_binding(),
+                    resource: energies.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
