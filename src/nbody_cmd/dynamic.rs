@@ -3,7 +3,9 @@
 
 use anyhow::{bail, Context, Result};
 use duello::archive::{ScanArchive, Session, StructureFile};
-use duello::dmc::{self, DynamicRecord, DynamicRun, DynamicSpec, Estimate, Gpu, Phase};
+use duello::dmc::{
+    self, DynamicRecord, DynamicReport, DynamicRun, DynamicSpec, Estimate, Gpu, Phase, WindowCheck,
+};
 use duello::nbody::{NBodyRun, Stage};
 use std::path::{Path, PathBuf};
 
@@ -35,7 +37,7 @@ pub struct DynamicArgs {
     #[arg(long, value_delimiter = ',', num_args = 2, value_names = ["DT", "DR"], requires = "dynamic")]
     diffusion: Option<Vec<f64>>,
     /// Independent dynamic copies, one GPU workgroup each
-    #[arg(long, default_value = "24", requires = "dynamic")]
+    #[arg(long, default_value_t = DynamicSpec::default().copies, requires = "dynamic")]
     dynamic_copies: usize,
     /// PDB or mmCIF for hydrodynamics [default: the session's scanned structure]
     #[arg(long, requires = "dynamic")]
@@ -134,6 +136,11 @@ pub fn run(
     );
     let mut dynamics = pollster::block_on(start)?;
     drive(&mut dynamics)?;
+    if let Some([t, r]) = dynamics.step_clock() {
+        // Validation diagnostic: where it departs from the acceptance, the
+        // rescaled clock's assumption fails (Stage 6).
+        log::info!("Accepted step variance / proposed: translation {t:.4}, rotation {r:.4}");
+    }
     let record = DynamicRecord {
         spec,
         report: dynamics.report(),
@@ -156,7 +163,8 @@ fn equilibrate(run: &mut NBodyRun) -> Result<bool> {
 /// Sweeps per `step`: enough to keep the GPU's queue full.
 const STEP_SWEEPS: u64 = 1000;
 
-/// The facade never blocks, so the CLI naps while the GPU works.
+/// Steps, then blocks until the queued dispatches have run; each is under
+/// 0.1 s, so the GPU idles only briefly while the next ones are queued.
 fn drive(run: &mut DynamicRun) -> Result<()> {
     let mut phase = Phase::BurnIn;
     loop {
@@ -168,9 +176,7 @@ fn drive(run: &mut DynamicRun) -> Result<()> {
         if phase == Phase::Done {
             return Ok(());
         }
-        if run.settle()? {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        run.wait()?;
     }
 }
 
@@ -204,13 +210,37 @@ fn summarise(record: &DynamicRecord) {
     if let Some(a) = report.acceptance {
         println!("  acceptance = {a:.3}");
     }
+    window(report);
     if let Some(r) = &report.rescaled {
         let ratio = |e: Option<Estimate>, unit: f64| e.map_or("n/a".into(), |e| show(e, unit));
         println!(
-            "Acceptance-rescaled clock (Δt = A·δt), for comparison: D_t/D₀ = {}, τ₂/τ₂⁰ = {}",
+            "Sensitivity check, heuristic acceptance-rescaled clock (Δt = A·δt): D_t/D₀ = {}, τ₂/τ₂⁰ = {}",
             ratio(r.d_t, 1.0 / report.reference.d_t),
             ratio(r.tau[1], 6.0 * report.reference.d_r)
         );
+    }
+}
+
+/// The Einstein window, and a warning unless doubling its start confirmed it.
+fn window(report: &DynamicReport) {
+    let (Some([from, to]), Some(check)) = (report.fit_window, report.window_check) else {
+        return;
+    };
+    println!("  fit window = {from:.3}–{to:.3} ns ({check})");
+    if let Some(d) = report.window_start_doubled {
+        println!(
+            "  D_t/D₀ from twice its start = {}",
+            show(d, 1.0 / report.reference.d_t)
+        );
+    }
+    match check {
+        WindowCheck::Confirmed => {}
+        WindowCheck::Unconfirmed => log::warn!(
+            "D_t moves when the fit window's start doubles, or too few lags or copies to tell; run longer"
+        ),
+        WindowCheck::NoPlateau => log::warn!(
+            "D_eff is not flat over two doublings of the fitted lags, so D_t may not be long-time; run longer"
+        ),
     }
 }
 

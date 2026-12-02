@@ -11,7 +11,7 @@ use rand::{Rng, SeedableRng};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn archive() -> Option<ScanArchive> {
+pub(crate) fn archive() -> Option<ScanArchive> {
     let path = std::env::var("DUELLO_BENCH_ARCHIVE").ok()?;
     let bundle = crate::bundle::Bundle::from_zip(&std::fs::read(path).ok()?).unwrap();
     Some(bundle.scan.expect("the benchmark session needs a scan"))

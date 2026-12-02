@@ -151,6 +151,15 @@ fn a_session_alone_round_trips_without_scan_or_run_entries() {
     assert_eq!(stray, None);
 }
 
+/// `zip` with its manifest claiming format `version`.
+fn with_version(zip: &[u8], version: u32) -> Vec<u8> {
+    with_entry_edited(zip, "manifest.json", |_, bytes| {
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        json["version"] = version.into();
+        *bytes = serde_json::to_vec(&json).unwrap();
+    })
+}
+
 /// Copies `zip`, letting `edit` rename or rewrite `path`.
 fn with_entry_edited(zip: &[u8], path: &str, edit: impl Fn(&mut String, &mut Vec<u8>)) -> Vec<u8> {
     use std::io::{Read, Write};
@@ -566,12 +575,9 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
     assert!(entry_json(&zip, "twobody/scan.json")["settings"]
         .get("cutoff")
         .is_none());
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 12);
 
-    let v9 = with_entry_edited(&zip, "manifest.json", |_, bytes| {
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        *bytes = text.replace("\"version\":11", "\"version\":9").into_bytes();
-    });
+    let v9 = with_version(&zip, 9);
     let v9 = with_entry_edited(&v9, "twobody/scan.json", |_, bytes| {
         let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         json["settings"]["cutoff"] = 2000.0.into();
@@ -602,26 +608,65 @@ fn a_session_with_dynamics_round_trips() {
 #[test]
 fn a_version_10_session_opens_without_dynamics() {
     let zip = full().to_zip(&Extracts::default()).unwrap();
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
-    let v10 = with_entry_edited(&zip, "manifest.json", |_, bytes| {
-        let text = String::from_utf8(bytes.clone()).unwrap();
-        *bytes = text
-            .replace("\"version\":11", "\"version\":10")
-            .into_bytes();
-    });
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 12);
+    let v10 = with_version(&zip, 10);
     let restored = Bundle::from_zip(&v10).unwrap();
     assert!(restored.dynamics.is_none() && restored.dynamic_trajectory.is_none());
     assert!(restored.run.is_some());
 }
 
-/// One row per lag: time on the proposal clock, MSD, ⟨P₁⟩, ⟨P₂⟩, Tr Q̃.
+/// Format 11 dynamics predate the plateau window: they open, with its
+/// diagnostics unavailable, and the rest of the session with them.
+#[test]
+fn version_11_dynamics_open_without_window_diagnostics() {
+    let zip = with_version(&with_dynamics().to_zip(&Extracts::default()).unwrap(), 11);
+    let v11 = with_entry_edited(&zip, "manybody/dynamics.json", |_, bytes| {
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let report = json["report"].as_object_mut().unwrap();
+        for gone in ["d_eff", "msd_slope", "window_check", "window_start_doubled"] {
+            report.remove(gone);
+        }
+        report.insert("window_sensitivity".into(), serde_json::json!([1.5, null]));
+        *bytes = serde_json::to_vec(&json).unwrap();
+    });
+    let restored = Bundle::from_zip(&v11).unwrap();
+    let report = restored.dynamics.unwrap().report;
+    assert!(report.d_eff.is_empty() && report.window_check.is_none());
+    assert!(restored.run.is_some() && restored.dynamic_trajectory.is_some());
+    assert!(report.to_csv().contains("lag_ns,"));
+    assert_eq!(report.window_sensitivity, Some([Some(1.5), None]));
+}
+
+/// Resaving a format 11 session keeps its legacy window sensitivity.
+#[test]
+fn a_resaved_version_11_report_keeps_its_window_sensitivity() {
+    let mut bundle = with_dynamics();
+    bundle.dynamics.as_mut().unwrap().report.window_sensitivity = Some([Some(1.5), Some(1.2)]);
+    let restored = round_trip(&bundle);
+    assert_eq!(restored.dynamics, bundle.dynamics);
+}
+
+/// One row per lag: time on the proposal clock, MSD, D_eff, log-log slope,
+/// ⟨P₁⟩, ⟨P₂⟩, Tr Q̃.
 #[test]
 fn the_diffusion_extract_has_the_documented_columns() {
     let zip = with_dynamics().to_zip(&Extracts::default()).unwrap();
     let csv = entry_text(&zip, "manybody/diffusion.csv");
     let rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(rows[0], "lag_ns,msd_A2,c1,c2,trace_q");
+    assert_eq!(
+        rows[0],
+        "lag_ns,msd_A2,d_eff_A2_per_ns,msd_slope,c1,c2,trace_q"
+    );
     assert_eq!(rows.len(), 3);
     assert!(rows[1].starts_with("0.1,6,"), "{}", rows[1]);
     assert!(csv.contains("proposal clock"));
+}
+
+/// Only dynamics are refused by version: a version 11 session without them
+/// still opens.
+#[test]
+fn a_version_11_session_without_dynamics_opens() {
+    let zip = full().to_zip(&Extracts::default()).unwrap();
+    let restored = Bundle::from_zip(&with_version(&zip, 11)).unwrap();
+    assert!(restored.dynamics.is_none() && restored.run.is_some());
 }

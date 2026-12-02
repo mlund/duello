@@ -1,5 +1,7 @@
 //! Dynamic MC sweeps on the GPU: one workgroup per copy.
 
+#[cfg(test)]
+mod bench;
 mod budget;
 mod kernel;
 
@@ -10,13 +12,18 @@ use super::DynamicsError;
 #[cfg(test)]
 use crate::backend::gpu_context::Limits;
 use crate::backend::gpu_context::{GpuContext, ScopeError};
-use crate::nbody::{Frame, PairEnergy, Pose};
+#[cfg(test)]
+use crate::nbody::PairEnergy;
+use crate::nbody::{beta_of, min_box_length, Frame, Pose};
 use crate::{UnitQuaternion, Vector3};
 pub(in crate::dmc) use budget::MAX_PENDING_READBACKS;
-use budget::{budget, dispatch_plan, Layout, TableSize, COUNTER_WORDS, IMAGE_BYTES, POSE_BYTES};
+use budget::{
+    budget, dispatch_plan, moves_per_dispatch, Layout, TableSize, COUNTER_WORDS, IMAGE_BYTES,
+    POSE_BYTES,
+};
 use icotable::gpu::{GpuTable, Precision};
 use icotable::Table6DAdaptive;
-use kernel::{Entry, Mode, Params, AUDIT_SLOT};
+use kernel::{Entry, Mode, Params, AUDIT_SLOT, STEP_SCALE, STEP_SLOT};
 use std::sync::Arc;
 
 /// One copy's state as read back: poses wrapped in the box, how often each
@@ -29,6 +36,9 @@ pub(super) struct DynamicFrame {
     pub attempted: u64,
     /// Moves whose old pose overlapped; must stay 0.
     pub old_overlaps: u64,
+    /// Σ|Δr|²/σ_t² and Σ|ω|²/σ_r² over accepted moves: the clock the walk
+    /// actually ran, against acceptance × δt (I3's secondary comparison).
+    pub accepted_steps: [f64; 2],
 }
 
 impl DynamicFrame {
@@ -53,7 +63,8 @@ pub(super) struct Propagator {
     trace: Option<wgpu::Buffer>,
     copies: usize,
     box_length: f64,
-    sweep: u64,
+    /// Moves of every copy queued; dispatches may stop mid-sweep.
+    moves: u64,
     layout: Layout,
 }
 
@@ -62,7 +73,7 @@ impl Propagator {
     /// from here on.
     pub(super) async fn new(
         gpu: Arc<GpuContext>,
-        energy: &PairEnergy,
+        table: &Table6DAdaptive<f32>,
         dynamics: Dynamics,
         box_length: f64,
         start: &[Frame],
@@ -70,7 +81,7 @@ impl Propagator {
         seed: u64,
     ) -> Result<Self, DynamicsError> {
         let spec = Spec {
-            energy,
+            table,
             dynamics,
             box_length,
             start,
@@ -90,8 +101,9 @@ impl Propagator {
         extra: &[&wgpu::Buffer],
     ) -> Result<Self, DynamicsError> {
         let n_bodies = check_start(&spec)?;
-        let (layout, table) = gpu_table(&spec, n_bodies, limits)?;
-        let params = params(&spec, n_bodies, &layout);
+        let beta = beta_of(spec.table).map_err(|e| DynamicsError::BadStart(e.to_string()))?;
+        let (layout, table) = pack(spec.table, n_bodies, spec.copies, limits, spec.half)?;
+        let params = params(&spec, n_bodies, beta, &layout);
         let scopes = gpu.error_scopes();
         let kernel = Kernel::upload(&gpu, &layout, &table, &spec, params, mode, extra);
         let audit = audit_start(&gpu, &kernel, params, spec.copies).await;
@@ -112,27 +124,38 @@ impl Propagator {
             trace: None,
             copies: spec.copies,
             box_length: spec.box_length,
-            sweep: 0,
+            moves: 0,
             layout,
         })
     }
 
     /// Queue `sweeps` sweeps of every copy; returns at once. Split so no
-    /// dispatch outlasts a GPU watchdog (`dispatch_plan`).
+    /// dispatch outlasts a GPU watchdog (`dispatch_plan`). Runs dispatch
+    /// one at a time through [`Engine::dispatch`] instead.
+    #[cfg(test)]
     pub(super) fn advance(&mut self, sweeps: u32) {
         let plan = dispatch_plan(sweeps, self.params.n_bodies as usize, self.copies);
         self.queue(sweeps, plan);
     }
 
+    #[cfg(test)]
     fn queue(&mut self, sweeps: u32, plan: impl Iterator<Item = (u64, u32)>) {
+        let start = self.moves;
         for (first, moves) in plan {
-            at_move(&mut self.params, self.sweep, first, moves);
-            let bytes = bytemuck::bytes_of(&self.params);
-            self.gpu.queue.write_buffer(&self.params_buffer, 0, bytes);
-            self.gpu
-                .dispatch(&self.pipeline, &self.group, [self.copies as u32, 1]);
+            self.moves = start + first;
+            self.dispatch_moves(moves);
         }
-        self.sweep += u64::from(sweeps);
+        self.moves = start + u64::from(sweeps) * u64::from(self.params.n_bodies);
+    }
+
+    /// One dispatch of the next `moves` moves of every copy.
+    fn dispatch_moves(&mut self, moves: u32) {
+        at_move(&mut self.params, self.moves, moves);
+        let bytes = bytemuck::bytes_of(&self.params);
+        self.gpu.queue.write_buffer(&self.params_buffer, 0, bytes);
+        self.gpu
+            .dispatch(&self.pipeline, &self.group, [self.copies as u32, 1]);
+        self.moves += u64::from(moves);
     }
 
     /// Every copy's state after all queued sweeps.
@@ -167,7 +190,7 @@ impl Propagator {
         );
         let start = std::slice::from_ref(start);
         let spec = Spec {
-            energy,
+            table: energy.table(),
             dynamics,
             box_length: start[0].box_length,
             start,
@@ -198,7 +221,7 @@ impl Propagator {
             n_bodies: self.params.n_bodies as usize,
             copies: self.copies,
             box_length: self.box_length,
-            sweep: self.sweep,
+            sweep: self.moves / u64::from(self.params.n_bodies),
         }
     }
 
@@ -215,8 +238,7 @@ pub(super) fn estimate(
     copies: usize,
     limits: &wgpu::Limits,
 ) -> Result<GpuStatus, DynamicsError> {
-    let size = table_size(&GpuTable::new(table).map_err(packing)?);
-    Ok(status(&budget(size, n_bodies, copies, limits, false)?))
+    Ok(status(&pack(table, n_bodies, copies, limits, false)?.0))
 }
 
 fn status(l: &Layout) -> GpuStatus {
@@ -230,8 +252,12 @@ fn status(l: &Layout) -> GpuStatus {
 }
 
 impl Engine for Propagator {
-    fn advance(&mut self, sweeps: u32) -> Pending<()> {
-        Propagator::advance(self, sweeps);
+    fn moves_per_dispatch(&self) -> u64 {
+        moves_per_dispatch(self.params.n_bodies as usize, self.copies)
+    }
+
+    fn dispatch(&mut self, moves: u32) -> Pending<()> {
+        self.dispatch_moves(moves);
         let done = self.gpu.work_done();
         Box::pin(async move { done.await.map_err(|e| DynamicsError::Gpu(e.to_string())) })
     }
@@ -246,6 +272,16 @@ impl Engine for Propagator {
     fn poll(&self) -> Result<(), DynamicsError> {
         self.gpu
             .poll()
+            .map_err(|e| DynamicsError::Gpu(e.to_string()))
+    }
+
+    /// Waits for all queued work, not just the oldest: the run keeps at
+    /// most a few watchdog-sized dispatches queued, so the GPU idles only
+    /// while the driver refills the queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait(&self) -> Result<(), DynamicsError> {
+        self.gpu
+            .wait_idle()
             .map_err(|e| DynamicsError::Gpu(e.to_string()))
     }
 }
@@ -280,6 +316,8 @@ impl Shape {
                 accepted: wide(counters[c], 0),
                 attempted: wide(counters[c], 2),
                 old_overlaps: wide(counters[c], 4),
+                accepted_steps: [STEP_SLOT, STEP_SLOT + 2]
+                    .map(|at| wide(counters[c], at) as f64 / STEP_SCALE),
             })
             .collect()
     }
@@ -289,11 +327,11 @@ fn readback_failed(e: anyhow::Error) -> DynamicsError {
     DynamicsError::Gpu(format!("reading back the GPU state failed: {e}"))
 }
 
-/// Points `params` at `moves` moves from move `first` past sweep `sweep`.
-/// The sweep is 64-bit, so draws never repeat however long the run.
-fn at_move(params: &mut Params, sweep: u64, first: u64, moves: u32) {
+/// Points `params` at `moves` moves from move `first` of the run. The
+/// sweep is 64-bit, so draws never repeat however long the run.
+fn at_move(params: &mut Params, first: u64, moves: u32) {
     let n = u64::from(params.n_bodies);
-    let sweep = sweep + first / n;
+    let sweep = first / n;
     params.sweep_start = sweep as u32;
     params.sweep_start_hi = (sweep >> 32) as u32;
     params.body_start = (first % n) as u32;
@@ -312,7 +350,7 @@ async fn audit_start(
     copies: usize,
 ) -> Result<(), DynamicsError> {
     for (first, rows) in dispatch_plan(1, params.n_bodies as usize, copies) {
-        at_move(&mut params, 0, first, rows);
+        at_move(&mut params, first, rows);
         gpu.queue
             .write_buffer(&kernel.params, 0, bytemuck::bytes_of(&params));
         gpu.dispatch(&kernel.audit, &kernel.group, [copies as u32, 1]);
@@ -333,7 +371,7 @@ async fn audit_start(
 /// What `Propagator::new` takes besides the GPU.
 #[derive(Clone, Copy)]
 struct Spec<'a> {
-    energy: &'a PairEnergy,
+    table: &'a Table6DAdaptive<f32>,
     dynamics: Dynamics,
     box_length: f64,
     start: &'a [Frame],
@@ -348,7 +386,7 @@ struct Spec<'a> {
 /// and steps well inside it. Returns the number of bodies.
 fn check_start(spec: &Spec<'_>) -> Result<usize, DynamicsError> {
     let Spec {
-        energy,
+        table,
         dynamics,
         box_length,
         start,
@@ -363,8 +401,11 @@ fn check_start(spec: &Spec<'_>) -> Result<usize, DynamicsError> {
             f.box_length
         ));
     }
-    let shortest = energy.min_box_length();
-    if box_length.is_nan() || box_length < shortest {
+    if !(box_length as f32).is_finite() {
+        return bad(format!("the {box_length} Å box is beyond the GPU's f32"));
+    }
+    let shortest = min_box_length(table);
+    if box_length < shortest {
         return bad(format!(
             "the {box_length} Å box is shorter than twice the table's range, {shortest} Å"
         ));
@@ -377,7 +418,7 @@ fn check_start(spec: &Spec<'_>) -> Result<usize, DynamicsError> {
     {
         return bad("a body lies outside the box".into());
     }
-    dynamics.check_box(box_length, energy.table().rmin)?;
+    dynamics.check_box(box_length, table.rmin)?;
     Ok(n_bodies)
 }
 
@@ -400,10 +441,10 @@ fn check_frames(start: &[Frame], copies: usize) -> Result<usize, DynamicsError> 
     Ok(n_bodies)
 }
 
-fn params(spec: &Spec<'_>, n_bodies: usize, layout: &Layout) -> Params {
+fn params(spec: &Spec<'_>, n_bodies: usize, beta: f64, layout: &Layout) -> Params {
     Params {
         box_length: spec.box_length as f32,
-        beta: spec.energy.beta() as f32,
+        beta: beta as f32,
         translation_sigma: spec.dynamics.translation_sigma() as f32,
         rotation_sigma: spec.dynamics.rotation_sigma() as f32,
         n_bodies: n_bodies as u32,
@@ -470,21 +511,26 @@ impl Kernel {
     }
 }
 
-/// The table packed as `budget` says: f16 only when f32 won't fit.
-fn gpu_table(
-    spec: &Spec<'_>,
+/// The table packed as `budget` says: f16 only when f32 won't fit. Preview
+/// and launch share it, so the preview refuses what launch would. Sizing
+/// needs an f32 pack, dropped before the f16 one: one pack at a time.
+fn pack(
+    table: &Table6DAdaptive<f32>,
     n_bodies: usize,
+    copies: usize,
     limits: &wgpu::Limits,
+    half: bool,
 ) -> Result<(Layout, GpuTable), DynamicsError> {
-    let full = GpuTable::new(spec.energy.table()).map_err(packing)?;
-    let layout = budget(table_size(&full), n_bodies, spec.copies, limits, spec.half)?;
-    let table = match layout.precision {
+    let full = GpuTable::new(table).map_err(packing)?;
+    let layout = budget(table_size(&full), n_bodies, copies, limits, half)?;
+    let packed = match layout.precision {
         Precision::F32 => full,
         Precision::F16 => {
-            GpuTable::new_with(spec.energy.table(), Precision::F16).map_err(packing)?
+            drop(full);
+            GpuTable::new_with(table, Precision::F16).map_err(packing)?
         }
     };
-    Ok((layout, table))
+    Ok((layout, packed))
 }
 
 fn packing(e: anyhow::Error) -> DynamicsError {
@@ -578,7 +624,7 @@ pub(crate) mod tests {
 
     impl Propagator {
         /// Every copy's frames after all queued sweeps.
-        fn now(&self) -> Vec<DynamicFrame> {
+        pub(super) fn now(&self) -> Vec<DynamicFrame> {
             pollster::block_on(self.frames()).unwrap()
         }
     }
@@ -594,7 +640,7 @@ pub(crate) mod tests {
     ) -> Propagator {
         let new = Propagator::new(
             gpu.clone(),
-            energy,
+            energy.table(),
             dynamics,
             start[0].box_length,
             start,
@@ -631,7 +677,7 @@ pub(crate) mod tests {
     }
 
     /// Mean and 3 standard errors.
-    fn mean_3se(x: &[f64]) -> (f64, f64) {
+    pub(super) fn mean_3se(x: &[f64]) -> (f64, f64) {
         let n = x.len() as f64;
         let mean = x.iter().sum::<f64>() / n;
         let var = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
@@ -674,6 +720,67 @@ pub(crate) mod tests {
             "C1 {c} ± {tol} vs {}",
             f1.powi(10)
         );
+    }
+
+    /// Every move of an ideal gas is accepted, so the accepted squared
+    /// steps, in units of σ², are χ² with 3 degrees of freedom: mean 3,
+    /// variance 6 per move, for translation and rotation alike.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn ideal_gas_accepts_the_whole_step_variance() {
+        let Some(gpu) = gpu() else { return };
+        let energy = PairEnergy::new(test_tables::ideal_gas()).unwrap();
+        let start = [random_frame(0, 64, 1000.0, 5)];
+        let mut p = launch(&gpu, &energy, dynamics(), &start, 16, 7);
+        p.advance(20);
+        let frames = p.now();
+        let moves: u64 = frames.iter().map(|f| f.attempted).sum();
+        let tol = 3.0 * (6.0 / moves as f64).sqrt();
+        for axis in 0..2 {
+            let sum: f64 = frames.iter().map(|f| f.accepted_steps[axis]).sum();
+            let mean = sum / moves as f64;
+            assert!((mean - 3.0).abs() < tol, "axis {axis}: {mean} ± {tol}");
+        }
+    }
+
+    /// The tallies measure the committed move: a step lost to f32 rounding
+    /// of a far-from-origin position moved nothing, so it adds nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn step_tallies_count_only_what_was_committed() {
+        let Some(gpu) = gpu() else { return };
+        let energy = PairEnergy::new(test_tables::ideal_gas()).unwrap();
+        let tiny = Dynamics::new(Diffusion::new(10.0, 0.02).unwrap(), 1e-14).unwrap();
+        let mut start = random_frame(0, 1, 128.0, 3);
+        start.poses[0].position = Vector3::new(96.0, 96.0, 96.0);
+        let mut p = launch(&gpu, &energy, tiny, &[start], 4, 5);
+        p.advance(200);
+        for f in p.now() {
+            assert_eq!(f.accepted, f.attempted);
+            assert_eq!(f.unwrapped(0), Vector3::new(96.0, 96.0, 96.0));
+            let mean = f.accepted_steps[0] / f.attempted as f64;
+            assert!(mean < 0.01, "translation {mean}");
+        }
+    }
+
+    /// Invariant I3: a copy's accepted squared steps pass 2³² fixed-point
+    /// units (~22k moves) and keep counting through the high word.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn i3_step_tallies_carry_past_32_bits() {
+        let Some(gpu) = gpu() else { return };
+        let energy = PairEnergy::new(test_tables::ideal_gas()).unwrap();
+        let start = [random_frame(0, 64, 1000.0, 5)];
+        let mut p = launch(&gpu, &energy, dynamics(), &start, 2, 11);
+        p.advance(1000);
+        for f in p.now() {
+            assert!(f.accepted_steps[0] * STEP_SCALE > 2.0 * f64::from(u32::MAX));
+            let tol = 4.0 * (6.0 / f.attempted as f64).sqrt();
+            for (axis, sum) in f.accepted_steps.iter().enumerate() {
+                let mean = sum / f.attempted as f64;
+                assert!((mean - 3.0).abs() < tol, "axis {axis}: {mean} ± {tol}");
+            }
+        }
     }
 
     /// Poses and images as raw bits, for exact comparison.
@@ -991,6 +1098,32 @@ pub(crate) mod tests {
         assert!((ratio - expected).abs() < tol);
     }
 
+    /// The kernel works in f32, so the box must be finite there (I8).
+    #[test]
+    fn boxes_beyond_f32_are_refused() {
+        let energy = walled_table();
+        // One body: no pairs, so the overlap audit can't catch it; the
+        // first wrap in f32 would make NaN coordinates.
+        for l in [f64::INFINITY, 1e39] {
+            let mut lone = spaced_frame(1, 20.0, 6.0, 1);
+            lone.box_length = l;
+            let spec = Spec {
+                table: energy.table(),
+                dynamics: dynamics(),
+                box_length: l,
+                start: std::slice::from_ref(&lone),
+                copies: 1,
+                seed: 0,
+                half: false,
+            };
+            let err = check_start(&spec);
+            assert!(
+                matches!(err, Err(DynamicsError::BadStart(_))),
+                "{l}: {err:?}"
+            );
+        }
+    }
+
     /// Bad starts are refused before anything touches the GPU (I8): the
     /// kernel and readback assume n_bodies × copies poses inside one box at
     /// least twice the table's range (16 Å here), and σ_t < L/4.
@@ -1016,7 +1149,7 @@ pub(crate) mod tests {
         ];
         for (start, l, copies) in bad {
             let spec = Spec {
-                energy: &energy,
+                table: energy.table(),
                 dynamics: d,
                 box_length: l,
                 start,
@@ -1029,7 +1162,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             check_start(&Spec {
-                energy: &energy,
+                table: energy.table(),
                 dynamics: d,
                 box_length: 20.0,
                 start: std::slice::from_ref(&ok),
@@ -1043,7 +1176,7 @@ pub(crate) mod tests {
         let mut box18 = spaced_frame(2, 18.0, 6.0, 4);
         box18.box_length = 18.0;
         let err = check_start(&Spec {
-            energy: &energy,
+            table: energy.table(),
             dynamics: big,
             box_length: 18.0,
             start: std::slice::from_ref(&box18),
@@ -1057,6 +1190,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// The preview refuses what launch would: a table that packs in f32 but
+    /// not in the f16 that `limits` force (energies past f16's range).
+    #[test]
+    fn estimate_packs_at_the_precision_it_reports() {
+        let mild = test_tables::table(|r, a, _| -(r + a.x));
+        let mut deep = mild.clone();
+        deep.data[0] = -7e4;
+        let size = table_size(&GpuTable::new(&mild).unwrap());
+        // Bindings for the f16 chunks only; f32 needs more.
+        let binding = (4 * size.words)
+            .max(3 * size.energies_f32)
+            .next_multiple_of(4);
+        let chunks = (2 * size.energies_f32).div_ceil(binding);
+        assert!((4 * size.energies_f32).div_ceil(binding) > chunks);
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: binding,
+            max_storage_buffers_per_shader_stage: budget::OTHER_STORAGE_BINDINGS + chunks as u32,
+            ..wgpu::Limits::default()
+        };
+        let ok = estimate(&mild, 2, 1, &limits).unwrap();
+        assert_eq!(ok.precision, Precision::F16.into());
+        assert!(estimate(&deep, 2, 1, &limits).is_err());
+    }
+
     /// Sweeps count in 64 bits: across 2³² a run is the same however it is
     /// chunked, and sweep 2³² doesn't replay sweep 0's draws.
     #[test]
@@ -1067,7 +1225,7 @@ pub(crate) mod tests {
         let start = [random_frame(0, 8, 50.0, 9)];
         let run = |from: u64, chunks: &[u32]| {
             let mut p = launch(&gpu, &energy, dynamics(), &start, 2, 1);
-            p.sweep = from;
+            p.moves = from * 8;
             chunks.iter().for_each(|&n| p.advance(n));
             bits(&p.now())
         };
@@ -1091,7 +1249,7 @@ pub(crate) mod tests {
     ) -> Propagator {
         let box_length = start[0].box_length;
         let spec = Spec {
-            energy,
+            table: energy.table(),
             dynamics: dynamics(),
             box_length,
             start,
@@ -1210,7 +1368,7 @@ pub(crate) mod tests {
         let x = back.poses[0].position.x;
         assert!(x < l, "read back x = {x}, L = {l}");
         let back = [back];
-        let again = Propagator::new(gpu.clone(), &energy, dynamics(), l, &back, 1, 1);
+        let again = Propagator::new(gpu.clone(), energy.table(), dynamics(), l, &back, 1, 1);
         assert!(pollster::block_on(again).is_ok());
     }
 
@@ -1226,7 +1384,7 @@ pub(crate) mod tests {
         start.poses[1].position = start.poses[0].position;
         start.poses[1].position.x = (start.poses[0].position.x + 3.0) % 20.0;
         let start = [start];
-        let new = Propagator::new(gpu, &energy, dynamics(), 20.0, &start, 1, 0);
+        let new = Propagator::new(gpu, energy.table(), dynamics(), 20.0, &start, 1, 0);
         let err = pollster::block_on(new).err();
         assert!(matches!(err, Some(DynamicsError::BadStart(_))), "{err:?}");
     }
@@ -1248,7 +1406,7 @@ pub(crate) mod tests {
         );
         assert!(b - a < 5.0, "the example must round into contact");
         let start = [start];
-        let new = Propagator::new(gpu, &energy, dynamics(), 100.0, &start, 1, 0);
+        let new = Propagator::new(gpu, energy.table(), dynamics(), 100.0, &start, 1, 0);
         let err = pollster::block_on(new).err();
         assert!(matches!(err, Some(DynamicsError::BadStart(_))), "{err:?}");
     }

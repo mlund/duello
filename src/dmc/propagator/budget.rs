@@ -4,16 +4,28 @@
 use crate::dmc::DynamicsError;
 use icotable::gpu::Precision;
 
-/// Pair evaluations one copy may make per dispatch: about a tenth of a
-/// second of one workgroup's serial work, well inside driver watchdogs.
+// Dispatches stay within GPU watchdogs (about 2 s on Windows, a few in
+// browsers) on GPUs several times slower than the one timed. On an Apple
+// M4 (10 cores, lysozyme table, dmc_benchmark) a move costs about
+// 45 µs + 0.1 µs per body, mostly barriers, until about 48 copies fill the
+// GPU; past that, all copies together run some 1.1e8 (N = 200) to 1.8e8
+// (N = 400) pair lookups per second. Under the bounds below a dispatch
+// took at most about 0.1 s there.
+
+/// Moves of one copy per dispatch: the per-move barriers set its time
+/// when bodies are few.
+pub(super) const MAX_MOVES_PER_COPY: u64 = 1 << 10;
+/// Moves of all copies together per dispatch: their barriers cost time even
+/// when bodies are too few to bound the pairs.
+pub(super) const MAX_MOVES_PER_DISPATCH: u64 = 1 << 16;
+/// Pair evaluations one copy may make per dispatch, for many bodies.
 pub(super) const MAX_PAIRS_PER_COPY: u64 = 1 << 20;
 /// Pair evaluations of all copies together per dispatch: copies run side by
-/// side, but a GPU holds only so many workgroups at once. Neither bound is
-/// timed yet (Stage 6).
-pub(super) const MAX_PAIRS_PER_DISPATCH: u64 = 1 << 25;
+/// side, but a GPU holds only so many workgroups at once.
+pub(super) const MAX_PAIRS_PER_DISPATCH: u64 = 1 << 23;
 
 /// `sweeps` × `n_bodies` moves as dispatches of (first move, moves), each
-/// within both bounds above; a dispatch may stop mid-sweep. Draws are
+/// within the bounds above; a dispatch may stop mid-sweep. Draws are
 /// indexed by (sweep, body), so the split doesn't change the trajectory.
 /// `budget` has refused runs where one move per copy breaks a bound.
 pub(super) fn dispatch_plan(
@@ -22,8 +34,17 @@ pub(super) fn dispatch_plan(
     copies: usize,
 ) -> impl Iterator<Item = (u64, u32)> {
     let n = n_bodies.max(1) as u64;
-    let per = (MAX_PAIRS_PER_COPY / n).min(MAX_PAIRS_PER_DISPATCH / (n * copies.max(1) as u64));
-    split(u64::from(sweeps) * n, per)
+    split(u64::from(sweeps) * n, moves_per_dispatch(n_bodies, copies))
+}
+
+/// Moves of every copy one dispatch may hold under the bounds above.
+pub(super) fn moves_per_dispatch(n_bodies: usize, copies: usize) -> u64 {
+    let n = n_bodies.max(1) as u64;
+    let copies = copies.max(1) as u64;
+    (MAX_PAIRS_PER_COPY / n)
+        .min(MAX_PAIRS_PER_DISPATCH / (n * copies))
+        .min(MAX_MOVES_PER_COPY)
+        .min(MAX_MOVES_PER_DISPATCH / copies)
 }
 
 /// `total` moves in dispatches of `per` (at least one).
@@ -52,8 +73,10 @@ pub(super) const POSE_BYTES: usize = 32;
 /// Per body: three i32 image counts.
 pub(super) const IMAGE_BYTES: usize = 12;
 /// Per copy: accepted, attempted and old-pose overlaps as 64-bit counts
-/// (two u32 each; 200 bodies overflow 32 bits in 2·10⁷ sweeps), plus padding.
-pub(super) const COUNTER_WORDS: usize = 8;
+/// (two u32 each; 200 bodies overflow 32 bits in 2·10⁷ sweeps), the audit
+/// word, padding, then the accepted squared steps (translation, rotation)
+/// as 64-bit fixed point.
+pub(super) const COUNTER_WORDS: usize = 12;
 const COUNTER_BYTES: u64 = 4 * COUNTER_WORDS as u64;
 
 /// A table's size in u32 words, as `GpuTable` packs it at f32.
@@ -149,6 +172,11 @@ fn check_dispatch(
 ) -> Result<(), DynamicsError> {
     let allowed = u64::from(limits.max_compute_workgroups_per_dimension);
     fits("copies", copies as u64, allowed)?;
+    fits(
+        "one move in every copy",
+        copies as u64,
+        MAX_MOVES_PER_DISPATCH,
+    )?;
     let move_pairs = n_bodies as u64;
     fits("pairs of one move", move_pairs, MAX_PAIRS_PER_COPY)?;
     let all = move_pairs * copies as u64;
@@ -220,7 +248,7 @@ mod tests {
         assert_eq!(layout.storage_bindings, 6);
         assert_eq!(layout.poses_bytes, 32 * 200 * 24);
         assert_eq!(layout.images_bytes, 12 * 200 * 24);
-        assert_eq!(layout.counters_bytes, 32 * 24);
+        assert_eq!(layout.counters_bytes, 48 * 24);
         assert_eq!(layout.table_bytes, 4 * 1000 + 200_000_000);
         let readback = layout.poses_bytes + layout.images_bytes + layout.counters_bytes;
         assert_eq!(
@@ -235,8 +263,10 @@ mod tests {
 
     /// Every move once, in order, and no dispatch makes one copy evaluate
     /// more than `MAX_PAIRS_PER_COPY` pairs or all copies together more than
-    /// `MAX_PAIRS_PER_DISPATCH`: 4000 bodies split a sweep, many copies
-    /// shorten the dispatch.
+    /// `MAX_PAIRS_PER_DISPATCH`, nor more than `MAX_MOVES_PER_COPY` moves
+    /// per copy or `MAX_MOVES_PER_DISPATCH` in all: 4000 bodies split a
+    /// sweep, many copies shorten the dispatch, and few bodies or 65 535
+    /// one-body copies still get short dispatches.
     #[test]
     fn dispatches_bound_the_work_per_copy_and_in_all() {
         let cases = [
@@ -246,6 +276,8 @@ mod tests {
             (50, 300, 5000),
             (1, 1, 1),
             (0, 10, 3),
+            (400, 50, 1),
+            (3, 1, 65_535),
         ];
         for (sweeps, n, copies) in cases {
             let plan: Vec<(u64, u32)> = dispatch_plan(sweeps, n, copies).collect();
@@ -255,6 +287,9 @@ mod tests {
                 let pairs = u64::from(moves) * n as u64;
                 assert!(moves >= 1 && pairs <= MAX_PAIRS_PER_COPY, "{plan:?}");
                 assert!(pairs * copies as u64 <= MAX_PAIRS_PER_DISPATCH, "{plan:?}");
+                assert!(u64::from(moves) <= MAX_MOVES_PER_COPY, "{plan:?}");
+                let all = u64::from(moves) * copies as u64;
+                assert!(all <= MAX_MOVES_PER_DISPATCH, "{plan:?}");
                 next += u64::from(moves);
             }
             assert_eq!(next, u64::from(sweeps) * n as u64);
@@ -372,6 +407,27 @@ mod tests {
         let err = budget(table, 2, 70_000, &webgpu_defaults(), false).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what == "copies"),
+            "{err:?}"
+        );
+    }
+
+    /// Past one move per copy per dispatch, even an adapter allowing more
+    /// workgroups is refused.
+    #[test]
+    fn copies_beyond_one_move_each_are_refused() {
+        let table = TableSize {
+            words: 1000,
+            energies_f32: 1000,
+        };
+        let wide = wgpu::Limits {
+            max_compute_workgroups_per_dimension: u32::MAX,
+            ..one_gib()
+        };
+        let copies = MAX_MOVES_PER_DISPATCH as usize;
+        assert!(budget(table, 1, copies, &wide, false).is_ok());
+        let err = budget(table, 1, copies + 1, &wide, false).unwrap_err();
+        assert!(
+            matches!(&err, DynamicsError::Budget { what, .. } if what.contains("move")),
             "{err:?}"
         );
     }

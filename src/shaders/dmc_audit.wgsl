@@ -22,5 +22,5 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
         if lane < stride { flags[lane] += flags[lane + stride]; }
         workgroupBarrier();
     }
-    if lane == 0u { counters[8u * copy + AUDIT_SLOT] += flags[0]; }
+    if lane == 0u { counters[COUNTER_WORDS * copy + AUDIT_SLOT] += flags[0]; }
 }

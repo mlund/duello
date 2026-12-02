@@ -16,6 +16,7 @@ use nalgebra::Matrix3;
 pub(super) use rotation::Rotation;
 use store::{lag_frames, Sample, Store};
 pub(super) use translation::Translation;
+pub use translation::WindowCheck;
 
 /// Accumulates every copy's frames; [`Correlator::curves`] averages them.
 pub(super) struct Correlator {
@@ -34,6 +35,10 @@ pub(super) struct LagPoint {
     pub tau: f64,
     /// ⟨|Δr|²⟩, Å².
     pub msd: f64,
+    /// Local ⅙ dMSD/dτ (Å²/ns) and d ln MSD / d ln τ, which pick the
+    /// Einstein window; see `fit`.
+    pub d_eff: Option<f64>,
+    pub msd_slope: Option<f64>,
     /// ⟨P₁⟩ and ⟨P₂⟩ of body-fixed directions, averaged over directions.
     pub c1: f64,
     pub c2: f64,
@@ -145,19 +150,25 @@ impl Correlator {
         let covered = (0..tau.len())
             .take_while(|&i| MIN_SPANS * lag_frames(i) <= run)
             .count();
+        let resamples = Resamples::new(&self.stores);
+        let local = local(&tau[..covered], &pooled, &resamples);
         let sampled = Sampled {
             pooled: &pooled,
             tau: &tau[..covered],
-            resamples: &Resamples::new(&self.stores),
+            resamples: &resamples,
             first: 10.0 * self.frame_interval,
         };
+        // Beyond the fitted lags, no local values: they'd lean on lags the
+        // fit leaves out.
+        let at = |v: &[Option<f64>], i: usize| v.get(i).copied().flatten();
         Curves {
-            translation: translation::translation(&sampled),
+            translation: translation::translation(&sampled, &local),
             rotation: rotation::rotation(&sampled),
-            lags: pooled
-                .iter()
-                .zip(&tau)
-                .map(|(m, &t)| lag_point(m, t))
+            lags: (0..pooled.len())
+                .map(|i| {
+                    let d_eff = at(&local.rates, i).map(|r| r / 6.0);
+                    lag_point(&pooled[i], tau[i], d_eff, at(&local.slopes, i))
+                })
                 .collect(),
         }
     }
@@ -180,6 +191,31 @@ struct Sampled<'a> {
     first: f64,
 }
 
+/// MSD slopes and rates over the fitted lags `tau`, the slopes' errors and
+/// the rates of every draw (rates are compared in pairs), from one pass.
+fn local(tau: &[f64], pooled: &[Moments], resamples: &Resamples) -> fit::Local {
+    let near = fit::neighbourhoods(tau);
+    let curves = |m: &[Moments]| {
+        let msd: Vec<f64> = m[..tau.len()].iter().map(Moments::msd).collect();
+        fit::slopes_and_rates(tau, &near, &msd)
+    };
+    let [slopes, rates] = curves(pooled);
+    let (slope_draws, rate_draws): (Vec<_>, Vec<_>) = resamples
+        .map(curves)
+        .into_iter()
+        .map(|[s, r]| (s, r))
+        .unzip();
+    let slope_errors = (0..tau.len())
+        .map(|k| bootstrap::spread(slope_draws.iter().map(|s| s[k])))
+        .collect();
+    fit::Local {
+        slopes,
+        slope_errors,
+        rates,
+        rate_draws,
+    }
+}
+
 impl Sampled<'_> {
     /// Indices of the lags fits may use.
     fn fitted(&self) -> impl Iterator<Item = usize> + '_ {
@@ -187,12 +223,14 @@ impl Sampled<'_> {
     }
 }
 
-fn lag_point(m: &Moments, tau: f64) -> LagPoint {
+fn lag_point(m: &Moments, tau: f64, d_eff: Option<f64>, msd_slope: Option<f64>) -> LagPoint {
     let [c1, c2] = m.legendre();
     let q_cov = m.q_cov();
     LagPoint {
         tau,
         msd: m.msd(),
+        d_eff,
+        msd_slope,
         c1,
         c2,
         rotation_d: rotation::diffusion(&q_cov, tau),

@@ -325,6 +325,17 @@ impl GpuContext {
         Ok(())
     }
 
+    /// Blocks until all submitted work has run, then runs its callbacks;
+    /// for native drivers, which would otherwise poll in a loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_idle(&self) -> anyhow::Result<()> {
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })?;
+        Ok(())
+    }
+
     /// Copies `buffers` into one staging buffer and requests its mapping.
     fn stage(
         &self,

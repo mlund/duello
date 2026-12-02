@@ -74,6 +74,6 @@ pub fn dynamics(record: &DynamicRecord) -> Entry<'static> {
         "manybody/diffusion.csv",
         record.report.to_csv(),
         "text/csv",
-        "Dynamic MC: MSD, ⟨P₁⟩, ⟨P₂⟩ and Tr Q̃ against lag time, fits as # comments",
+        "Dynamic MC: MSD, D_eff, its log-log slope, ⟨P₁⟩, ⟨P₂⟩ and Tr Q̃ against lag time, fits as # comments",
     )
 }

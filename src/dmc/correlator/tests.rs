@@ -39,6 +39,7 @@ fn frame(
         accepted: 0,
         attempted: 0,
         old_overlaps: 0,
+        accepted_steps: [0.0; 2],
     }
 }
 
@@ -102,6 +103,7 @@ fn random_walk(sigma: [f64; 3], copies: usize, n: usize, frames: usize, dt: f64)
 }
 
 /// Standard error from a 95% interval of a normal estimate.
+/// From the 95% interval, as for a normal estimate.
 fn standard_error(e: &Estimate) -> f64 {
     let [lo, hi] = e.ci95.unwrap();
     (hi - lo) / (2.0 * 1.96)
@@ -196,10 +198,104 @@ fn window_excludes_the_ballistic_start() {
         (d.value - expected).abs() < 3.0 * standard_error(d),
         "{d:?} vs {expected}"
     );
-    // Half a decade either way of a well-chosen start barely moves D.
-    for shifted in translation.start_shifted {
-        assert_relative_eq!(shifted.unwrap(), d.value, max_relative = 0.05);
+    assert_eq!(translation.check, WindowCheck::Confirmed);
+}
+
+/// A free walk of σ = 0.1 per axis plus a cage, an AR(1) offset with
+/// a = 0.98 and variance s² = 0.0742: per axis MSD = 0.01·k + 2s²(1 − aᵏ),
+/// so D_eff/D∞ = 1 + 0.3·aᵏ falls from 1.25 to within 5% only past k ≈ 80,
+/// while the log-log slope stays above 0.92: inside 1 ± 0.1 throughout,
+/// as near-contact crowding bends the MSD of a protein solution.
+fn caged_walk(copies: usize, n: usize, frames: usize, dt: f64) -> Correlator {
+    let (a, s, sigma) = (0.98_f64, 0.0742_f64.sqrt(), 0.1);
+    let mut correlator = Correlator::new(n, copies, dt).unwrap();
+    let mut rng = rng(3);
+    let q = vec![UnitQuaternion::identity(); n];
+    let mut gauss = |scale: f64| Vector3::from_fn(|_, _| scale * normal(&mut rng));
+    for copy in 0..copies {
+        let mut free = vec![Vector3::repeat(L / 2.0); n];
+        let mut cage: Vec<Vector3> = (0..n).map(|_| gauss(s)).collect();
+        for sweep in 0..frames as u64 {
+            let r: Vec<Vector3> = free.iter().zip(&cage).map(|(f, c)| f + c).collect();
+            correlator.observe(&frame(copy, sweep, &r, &q)).unwrap();
+            for (f, c) in free.iter_mut().zip(&mut cage) {
+                *f += gauss(sigma);
+                *c = *c * a + gauss(s * (1.0 - a * a).sqrt());
+            }
+        }
     }
+    correlator
+}
+
+// The window starts where D_eff stops falling, not where the slope first
+// nears one; D∞ = σ²/(2Δt); doubling the start confirms it.
+#[test]
+fn window_starts_on_the_late_plateau() {
+    let dt = 0.1;
+    let translation = caged_walk(10, 20, 12_000, dt).curves().translation.unwrap();
+    let expected = 0.01 / (2.0 * dt);
+    let d = &translation.d;
+    assert!(
+        (d.value - expected).abs() < 3.0 * standard_error(d),
+        "{d:?} vs {expected}"
+    );
+    assert!(
+        translation.window[0] >= 80.0 * dt,
+        "{:?}",
+        translation.window
+    );
+    assert_eq!(translation.check, WindowCheck::Confirmed);
+    let doubled = translation.start_doubled.unwrap();
+    assert_relative_eq!(doubled.value, d.value, max_relative = 0.05);
+}
+
+// A run whose longest fitted lag is still in the crossover has no plateau:
+// its D is flagged, not passed off as long-time.
+#[test]
+fn a_run_ending_in_the_crossover_has_no_plateau() {
+    let translation = caged_walk(10, 20, 1200, 0.1).curves().translation.unwrap();
+    assert_eq!(translation.check, WindowCheck::NoPlateau);
+}
+
+// The curves a reader plots to judge the window: on the caged walk D_eff
+// falls from 1.25·D∞ and the log-log slope dips below one, then both
+// settle (see `caged_walk`).
+#[test]
+fn lags_carry_d_eff_and_log_log_slope() {
+    let dt = 0.1;
+    let curves = caged_walk(10, 20, 12_000, dt).curves();
+    let d_inf = 0.01 / (2.0 * dt);
+    let early = lag(&curves, 0.4);
+    let late = lag(&curves, 25.6);
+    assert_relative_eq!(early.d_eff.unwrap() / d_inf, 1.27, max_relative = 0.03);
+    assert_relative_eq!(late.d_eff.unwrap() / d_inf, 1.0, max_relative = 0.03);
+    assert_relative_eq!(early.msd_slope.unwrap(), 0.99, max_relative = 0.02);
+    assert!(lag(&curves, 6.4).msd_slope.unwrap() < 0.95);
+}
+
+// A plain walk diffuses from the first decade on; a small ensemble's noisy
+// last lags mustn't hide that plateau.
+#[test]
+fn a_small_ensemble_still_finds_its_plateau() {
+    for seed_copies in [8, 12, 16, 20] {
+        let translation = random_walk([0.3; 3], seed_copies, 1, 4000, 0.1)
+            .curves()
+            .translation
+            .unwrap();
+        assert_ne!(translation.check, WindowCheck::NoPlateau, "{seed_copies}");
+    }
+}
+
+// Confirmation needs the doubled start's relative shift shown within 5%:
+// its whole interval, not a symmetric error about the point. A 2% shift
+// with interval [1%, 6%] is not; neither is a shift with no interval.
+#[test]
+fn noise_never_confirms_a_shift() {
+    let at = |value: f64, ci95: Option<[f64; 2]>| Estimate { value, ci95 };
+    assert!(!translation::confirmed(&at(0.02, Some([0.01, 0.06]))));
+    assert!(!translation::confirmed(&at(0.0, None)));
+    assert!(!translation::confirmed(&at(-0.02, Some([-0.051, 0.0]))));
+    assert!(translation::confirmed(&at(0.02, Some([0.0, 0.04]))));
 }
 
 // Four times the replicas halve the interval. Not from fewer than 20:
@@ -683,5 +779,37 @@ mod adversarial {
             "{:?} vs {expected}",
             rotation.d_iso
         );
+    }
+}
+
+// One copy (allowed by `DynamicSpec`) has no bootstrap draws: every SE is
+// 0, so the plateau bounds stay a bare 5% on noisy late rates and a plain
+// walk is flagged as still falling.
+#[test]
+fn one_copy_is_never_said_to_have_no_plateau() {
+    let translation = random_walk([0.3; 3], 1, 50, 4000, 0.1)
+        .curves()
+        .translation
+        .unwrap();
+    // No draws: no noise scale, so neither a trend nor agreement is shown.
+    assert_eq!(
+        translation.check,
+        WindowCheck::Unconfirmed,
+        "{:?}",
+        translation.window
+    );
+}
+
+// Frozen bodies, MSD zero at every lag: no panic, no NaN, never confirmed.
+#[test]
+fn frozen_bodies_are_never_confirmed() {
+    let curves = random_walk([0.0; 3], 4, 3, 2000, 0.1).curves();
+    assert!(curves
+        .lags
+        .iter()
+        .all(|l| l.d_eff.is_none() && l.msd_slope.is_none()));
+    if let Some(t) = curves.translation {
+        assert_ne!(t.check, WindowCheck::Confirmed);
+        assert!(t.d.value.is_finite());
     }
 }

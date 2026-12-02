@@ -1,6 +1,6 @@
 //! What a dynamic run reports, in simulation and experimental units.
 
-use super::correlator::{self, Curves};
+use super::correlator::{self, Curves, WindowCheck};
 use super::spec::{DynamicReference, DynamicSpec};
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,13 @@ pub struct DynamicReport {
     /// Lag times (ns) and, per lag, MSD (Å²), ⟨P₁⟩, ⟨P₂⟩ and Tr Q̃.
     pub lag: Vec<f64>,
     pub msd: Vec<f64>,
+    /// Per lag, local ⅙ dMSD/dτ (Å²/ns) and log-log slope of the MSD: the
+    /// curves that place the Einstein window. Empty from format 11, which
+    /// predates them.
+    #[serde(default)]
+    pub d_eff: Vec<Option<f64>>,
+    #[serde(default)]
+    pub msd_slope: Vec<Option<f64>>,
     pub c1: Vec<f64>,
     pub c2: Vec<f64>,
     pub trace_q: Vec<f64>,
@@ -67,7 +74,16 @@ pub struct DynamicReport {
     pub d_rot_axes: Option<[Estimate; 3]>,
     /// First and last lag of the Einstein fit, ns.
     pub fit_window: Option<[f64; 2]>,
-    /// D_t with that window starting half a decade earlier and later.
+    /// Whether that window is long-time diffusion; see [`WindowCheck`].
+    /// `None` from format 11, whose window rule had no such check.
+    #[serde(default)]
+    pub window_check: Option<WindowCheck>,
+    /// D_t, Å²/ns, with the window's start doubled.
+    #[serde(default)]
+    pub window_start_doubled: Option<Estimate>,
+    /// Format 11's D_t with the window starting half a decade earlier and
+    /// later. Kept so a resave isn't lossy; new runs leave it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_sensitivity: Option<[Option<f64>; 2]>,
     /// √MSD at the longest lag over the body's radius of gyration.
     pub rms_over_rg: Option<f64>,
@@ -79,11 +95,12 @@ pub struct DynamicReport {
     /// Recording stopped at `max_trajectory_bytes`; analysis did not.
     pub trajectory_truncated: bool,
     pub experimental: ExperimentalView,
-    /// A secondary comparison on another clock; see [`Rescaled`].
+    /// A heuristic comparison on another clock; see [`Rescaled`].
     pub rescaled: Option<Rescaled>,
 }
 
-/// The proposal-clock results on the acceptance-rescaled clock Δt = A·δt.
+/// The proposal-clock results on the acceptance-rescaled clock Δt = A·δt:
+/// a heuristic comparison, not a measurement.
 ///
 /// García Daza, Cuetos & Patti, arXiv:2006.03510v1 (PRE 102, 013302, 2020),
 /// p. 4: "To relate the DMC simulation time step, δt_MC, to the time unit
@@ -92,8 +109,11 @@ pub struct DynamicReport {
 /// rescaling to Patti & Cuetos, PRE 86, 011403 (2012) (their ref. 6). The
 /// ⅓ and C_MC belong to their uniform moves of maximum δξ. Ours are
 /// Gaussian with variance σ² = 2Dδt per axis, so the same argument,
-/// ⟨ξ²⟩ = A·σ² = 2D·t, gives t = A·δt. Reported only for comparison; it is
-/// never fed back into the run.
+/// ⟨ξ²⟩ = A·σ² = 2D·t, gives t = A·δt. That step assumes acceptance is
+/// independent of the proposed step; contact and Metropolis rejections
+/// favour short steps, so the accepted translational and rotational
+/// variances can each differ from A·σ². Hence a heuristic, reported only
+/// for comparison and never fed back into the run.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rescaled {
     /// D_t / A, Å²/ns.
@@ -176,6 +196,8 @@ pub(super) fn build(curves: &Curves, facts: &Facts) -> DynamicReport {
         frames: facts.frames,
         lag: lags.iter().map(|l| l.tau).collect(),
         msd: lags.iter().map(|l| l.msd).collect(),
+        d_eff: lags.iter().map(|l| l.d_eff).collect(),
+        msd_slope: lags.iter().map(|l| l.msd_slope).collect(),
         c1: lags.iter().map(|l| l.c1).collect(),
         c2: lags.iter().map(|l| l.c2).collect(),
         trace_q: lags.iter().map(|l| l.q_cov.trace()).collect(),
@@ -184,7 +206,10 @@ pub(super) fn build(curves: &Curves, facts: &Facts) -> DynamicReport {
         d_rot: rotation.map(|r| Estimate::from(&r.d_iso)),
         d_rot_axes: rotation.map(|r| r.d.each_ref().map(Estimate::from)),
         fit_window: translation.map(|t| t.window),
-        window_sensitivity: translation.map(|t| t.start_shifted),
+        window_check: translation.map(|t| t.check),
+        window_start_doubled: translation
+            .and_then(|t| t.start_doubled.as_ref().map(Estimate::from)),
+        window_sensitivity: None,
         rms_over_rg: lags
             .last()
             .filter(|_| facts.radius_of_gyration > 0.0)
@@ -211,16 +236,25 @@ impl DynamicReport {
         csv += &fit("D_r", self.d_rot, "1/ns");
         csv += &fit("tau_1", self.tau[0], "ns");
         csv += &fit("tau_2", self.tau[1], "ns");
-        csv += "lag_ns,msd_A2,c1,c2,trace_q\n";
+        if let (Some([from, to]), Some(check)) = (self.fit_window, self.window_check) {
+            csv += &format!("# fit window = {from}..{to} ns, {check}\n");
+        }
+        csv += &fit("D_t, start doubled", self.window_start_doubled, "Å²/ns");
+        csv += "lag_ns,msd_A2,d_eff_A2_per_ns,msd_slope,c1,c2,trace_q\n";
+        // Read back from a file, columns may differ in length: blank, not panic.
+        let cell = |x: Option<f64>| x.map_or(String::new(), |x| x.to_string());
+        let at = |v: &[f64], i: usize| cell(v.get(i).copied());
+        let maybe = |v: &[Option<f64>], i: usize| cell(v.get(i).copied().flatten());
         for i in 0..self.lag.len() {
             let row = [
-                self.lag[i],
-                self.msd[i],
-                self.c1[i],
-                self.c2[i],
-                self.trace_q[i],
+                at(&self.lag, i),
+                at(&self.msd, i),
+                maybe(&self.d_eff, i),
+                maybe(&self.msd_slope, i),
+                at(&self.c1, i),
+                at(&self.c2, i),
+                at(&self.trace_q, i),
             ];
-            let row: Vec<String> = row.iter().map(f64::to_string).collect();
             csv += &row.join(",");
             csv.push('\n');
         }
@@ -241,6 +275,8 @@ fn sample_lags() -> Vec<correlator::LagPoint> {
     let lag = |tau: f64| correlator::LagPoint {
         tau,
         msd: 60.0 * tau,
+        d_eff: Some(10.0),
+        msd_slope: Some(1.0),
         c1: (-0.04 * tau).exp(),
         c2: (-0.12 * tau).exp(),
         q_cov: nalgebra::Matrix3::from_diagonal_element(0.25 * (1.0 - (-0.04 * tau).exp())),
@@ -386,7 +422,8 @@ mod tests {
                 d: estimate(4.0),
                 axes: [4.0; 3].map(estimate),
                 window: [1.0, 10.0],
-                start_shifted: [None, None],
+                check: WindowCheck::Confirmed,
+                start_doubled: None,
             }),
             rotation: Some(Rotation {
                 d: [0.02; 3].map(estimate),
@@ -408,6 +445,25 @@ mod tests {
         assert_eq!(report.d_t.unwrap().value, 4.0);
         assert_eq!(report.tau[1].unwrap().value, 10.0);
         assert!(report.rms_over_rg.is_none());
+    }
+
+    /// The curves that chose the window travel with the report and its CSV.
+    #[test]
+    fn report_carries_the_window_curves() {
+        let reference = reference();
+        let curves = Curves {
+            lags: sample_lags(),
+            translation: None,
+            rotation: None,
+        };
+        let report = build(&curves, &sample_facts(&reference));
+        assert_eq!(report.d_eff, vec![Some(10.0); 2]);
+        assert_eq!(report.msd_slope, vec![Some(1.0); 2]);
+        let csv = report.to_csv();
+        assert!(
+            csv.contains("lag_ns,msd_A2,d_eff_A2_per_ns,msd_slope,c1,c2,trace_q\n0.1,6,10,1,"),
+            "{csv}"
+        );
     }
 
     /// A one-bead body has no size to compare the MSD with.

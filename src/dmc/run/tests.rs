@@ -19,9 +19,13 @@ struct Gates {
 /// Finishes work only while its gate is open; frames drift along x.
 struct Fake {
     gates: Gates,
-    sweep: u64,
+    /// Moves of every copy queued so far.
+    moves: u64,
     copies: usize,
     n_bodies: usize,
+    per_dispatch: u64,
+    /// Dispatches submitted, as the GPU queue would hold them.
+    dispatches: Rc<Cell<u64>>,
 }
 
 fn gated<T: 'static>(gate: &Rc<Cell<bool>>, value: T) -> Pending<T> {
@@ -33,33 +37,54 @@ fn gated<T: 'static>(gate: &Rc<Cell<bool>>, value: T) -> Pending<T> {
 }
 
 impl Engine for Fake {
-    fn advance(&mut self, sweeps: u32) -> Pending<()> {
-        self.sweep += u64::from(sweeps);
+    fn moves_per_dispatch(&self) -> u64 {
+        self.per_dispatch
+    }
+
+    fn dispatch(&mut self, moves: u32) -> Pending<()> {
+        assert!(u64::from(moves) <= self.per_dispatch && moves > 0);
+        self.moves += u64::from(moves);
+        self.dispatches.set(self.dispatches.get() + 1);
         gated(&self.gates.done, ())
     }
 
     fn read(&mut self) -> Pending<Vec<DynamicFrame>> {
+        assert_eq!(
+            self.moves % self.n_bodies as u64,
+            0,
+            "frames are whole sweeps"
+        );
+        let sweep = self.moves / self.n_bodies as u64;
         let frame = |copy| DynamicFrame {
             frame: Frame {
                 copy,
-                sweep: self.sweep,
+                sweep,
                 box_length: 100.0,
                 poses: (0..self.n_bodies)
                     .map(|i| Pose {
-                        position: Vector3::new(0.01 * self.sweep as f64, 10.0 * i as f64, 0.0),
+                        position: Vector3::new(0.01 * sweep as f64, 10.0 * i as f64, 0.0),
                         orientation: UnitQuaternion::identity(),
                     })
                     .collect(),
             },
             images: vec![[0; 3]; self.n_bodies],
-            accepted: self.sweep * self.n_bodies as u64 / 2,
-            attempted: self.sweep * self.n_bodies as u64,
+            accepted: sweep * self.n_bodies as u64 / 2,
+            attempted: sweep * self.n_bodies as u64,
             old_overlaps: self.gates.overlaps.get(),
+            // Translations keep 0.8 of their proposed variance, rotations
+            // 0.6; the offset stands for burn-in, which mustn't count.
+            accepted_steps: [0.8, 0.6]
+                .map(|k| 1e6 + 3.0 * k * (sweep * self.n_bodies as u64 / 2) as f64),
         };
         gated(&self.gates.read, (0..self.copies).map(frame).collect())
     }
 
     fn poll(&self) -> Result<(), DynamicsError> {
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait(&self) -> Result<(), DynamicsError> {
         Ok(())
     }
 }
@@ -80,18 +105,28 @@ fn spec() -> DynamicSpec {
 }
 
 fn fake_run(spec: DynamicSpec) -> (DynamicRun, Gates) {
+    let (run, gates, _) = fake_run_split(spec, u64::MAX);
+    (run, gates)
+}
+
+/// A fake whose dispatches hold at most `per_dispatch` moves, and the
+/// count of dispatches it has taken.
+fn fake_run_split(spec: DynamicSpec, per_dispatch: u64) -> (DynamicRun, Gates, Rc<Cell<u64>>) {
     let archive = archive(true, &["X"]);
     let reference = reference(&archive, None, &spec).unwrap();
     let gates = Gates::default();
+    let dispatches = Rc::new(Cell::new(0));
     let fake = Fake {
         gates: gates.clone(),
-        sweep: 0,
+        moves: 0,
         copies: spec.copies,
         n_bodies: 3,
+        per_dispatch,
+        dispatches: dispatches.clone(),
     };
     let setup = Setup::new(&archive, reference, 3, 100.0, true, spec).unwrap();
     let run = DynamicRun::with_engine(Box::new(fake), setup, GpuStatus::default()).unwrap();
-    (run, gates)
+    (run, gates, dispatches)
 }
 
 /// Steps `sweeps` at a time, settling between, until `until` holds.
@@ -149,6 +184,20 @@ fn phases_follow_the_proposal_clock() {
     assert_eq!(report.acceptance, Some(0.5));
 }
 
+// Invariant I3: the step clock is measured over production, beside the
+// proposal clock, and never replaces it.
+#[test]
+fn the_step_clock_is_measured_over_production() {
+    let (mut run, gates) = fake_run(spec());
+    open(&gates);
+    assert_eq!(run.step_clock(), None);
+    drive_by(&mut run, 1000, |p| p.phase == Phase::Done);
+    let [t, r] = run.step_clock().unwrap();
+    approx::assert_relative_eq!(t, 0.5 * 0.8, max_relative = 1e-12);
+    approx::assert_relative_eq!(r, 0.5 * 0.6, max_relative = 1e-12);
+    approx::assert_relative_eq!(run.progress().time, 1.2, max_relative = 1e-12);
+}
+
 // Invariant I13: a stalled GPU bounds the work queued during burn-in.
 #[test]
 fn a_stalled_gpu_stops_submissions() {
@@ -165,6 +214,22 @@ fn a_stalled_gpu_stops_submissions() {
         status.outstanding_submissions as usize,
         MAX_OUTSTANDING_SUBMISSIONS
     );
+}
+
+// Invariant I13: the cap counts real GPU submissions. With two moves per
+// dispatch and three bodies, a large step queues four dispatches (eight
+// moves, two whole sweeps) and stops, however many sweeps it was given.
+#[test]
+fn the_cap_counts_dispatches_not_steps() {
+    let (mut run, gates, dispatches) = fake_run_split(spec(), 2);
+    run.step(1000).unwrap();
+    assert_eq!(dispatches.get(), MAX_OUTSTANDING_SUBMISSIONS as u64);
+    assert_eq!(run.progress().submitted_sweeps, 2);
+    // Resumed mid-sweep, the run still reaches every frame at whole sweeps.
+    open(&gates);
+    let p = drive_by(&mut run, 1000, |p| p.phase == Phase::Done);
+    assert_eq!(p.completed_sweeps, 40);
+    assert_eq!(run.report().frames, 11);
 }
 
 // Invariant I13: a chunk ending on a frame waits for a readback slot, while
@@ -276,6 +341,51 @@ fn start_takes_its_steps_from_the_reference() {
         max_relative = 1e-12
     );
     assert_eq!(used.rotation_sigma, given.rotation_sigma);
+}
+
+// Invariant I13, natively: a driver that waits instead of napping makes
+// progress each turn, so a run ends in about as many turns as it has
+// dispatches and readbacks (some 25 here), not one per spin.
+#[test]
+#[ignore = "needs a GPU adapter: run in release with --ignored"]
+fn a_waiting_driver_progresses_every_turn() {
+    let Some(gpu) = gpu() else { return };
+    let mut run = start(&gpu, given_reference(), &[spaced_start()]).unwrap();
+    let mut turns = 0;
+    while run.step(5).unwrap().phase != Phase::Done {
+        run.wait().unwrap();
+        turns += 1;
+        assert!(turns <= 60, "{turns} turns at {:?}", run.progress());
+    }
+    assert_eq!(run.report().frames, 11);
+}
+
+// Invariant I8: with the table borrowed rather than wrapped in a
+// PairEnergy, a table not for identical bodies is still a bad start.
+#[test]
+#[ignore = "needs a GPU adapter: run in release with --ignored"]
+fn i8_a_table_for_unlike_bodies_is_a_bad_start() {
+    let Some(gpu) = gpu() else { return };
+    let mut archive = archive(true, &["X"]);
+    let reference = reference(&archive, None, &spec()).unwrap();
+    let meta = archive.table.metadata.as_mut().unwrap();
+    meta.point_group = icotable::PointGroup::Asymmetric;
+    let frames = [spaced_start()];
+    let run = DynamicRun::start(&archive, reference.clone(), &frames, true, spec(), &gpu);
+    let r = pollster::block_on(run);
+    assert!(
+        matches!(r, Err(DynamicsError::BadStart(_))),
+        "{:?}",
+        r.err()
+    );
+    archive.table.metadata.as_mut().unwrap().temperature = None;
+    let run = DynamicRun::start(&archive, reference, &frames, true, spec(), &gpu);
+    let r = pollster::block_on(run);
+    assert!(
+        matches!(r, Err(DynamicsError::BadStart(_))),
+        "{:?}",
+        r.err()
+    );
 }
 
 /// An `NBodyRun` on the test archive, run into production.

@@ -12,7 +12,7 @@ use super::spec::{DynamicReference, DynamicSpec};
 use super::{within, DynamicsError};
 use crate::archive::{CgBody, ScanArchive, ScanSettings};
 use crate::backend::gpu_context::{GpuContext, Limits};
-use crate::nbody::{Frame, PairEnergy, Pose};
+use crate::nbody::{Frame, Pose};
 use observer::Observer;
 use schedule::Schedule;
 use serde::{Deserialize, Serialize};
@@ -20,10 +20,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-/// Chunks of sweeps (calls to `Engine::advance`) the GPU may hold
-/// unfinished; more would only queue work the browser can't cancel, and
-/// delay the frames a UI waits for. A chunk is at most the `sweeps` one
-/// `step` was given, split into watchdog-sized dispatches.
+/// Dispatches (GPU submissions) that may be unfinished at once; more would
+/// only queue work the browser can't cancel, and delay the frames a UI
+/// waits for. Each is within a watchdog-sized move budget.
 pub(super) const MAX_OUTSTANDING_SUBMISSIONS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,8 +143,12 @@ impl Setup {
     ) -> Result<Self, DynamicsError> {
         // One GPU workgroup per copy, and a dispatch dimension holds 65 535.
         within("copies", spec.copies as f64, 1.0, 65_535.0)?;
+        let schedule = Schedule::new(&spec, reference.time_step)?;
+        // Runs are counted in moves, which must not overflow.
+        let moves = schedule.end() as f64 * n_bodies as f64;
+        within("run length (moves)", moves, 0.0, (1u64 << 62) as f64)?;
         Ok(Self {
-            schedule: Schedule::new(&spec, reference.time_step)?,
+            schedule,
             reference,
             spec,
             equilibrated,
@@ -166,11 +169,12 @@ impl Setup {
 pub struct DynamicRun {
     engine: Box<dyn Engine>,
     setup: Setup,
+    /// Moves of every copy queued and run: dispatches may end mid-sweep.
     submitted: u64,
     completed: u64,
     /// Index of the next frame to read back.
     next_frame: u64,
-    /// Each submission's last sweep, oldest first.
+    /// Each dispatch's last move, oldest first.
     completions: VecDeque<(u64, Pending<()>)>,
     readbacks: VecDeque<Pending<Vec<DynamicFrame>>>,
     observer: Observer,
@@ -205,12 +209,10 @@ impl DynamicRun {
         };
         let (n_bodies, box_length) = check_start(archive, start, spec.copies, spec.burn_in)?;
         let setup = Setup::new(archive, reference, n_bodies, box_length, equilibrated, spec)?;
-        let energy = PairEnergy::new(archive.table.clone())
-            .map_err(|e| DynamicsError::BadStart(e.to_string()))?;
         let spec = &setup.spec;
         let propagator = Propagator::new(
             gpu.0.clone(),
-            &energy,
+            &archive.table,
             dynamics,
             box_length,
             start,
@@ -253,22 +255,30 @@ impl DynamicRun {
         Ok(self.progress())
     }
 
+    /// Dispatches up to `sweeps` sweeps' moves, one GPU submission each.
     fn submit(&mut self, sweeps: u64) {
-        let mut budget = sweeps;
+        let mut budget = sweeps.saturating_mul(self.n_bodies());
         loop {
             if self.read_due_frame() {
                 continue;
             }
-            let Some(chunk) = self.next_chunk(budget) else {
+            let Some(moves) = self.next_dispatch(budget) else {
                 break;
             };
-            self.completions.push_back((
-                self.submitted + u64::from(chunk),
-                self.engine.advance(chunk),
-            ));
-            self.submitted += u64::from(chunk);
-            budget -= u64::from(chunk);
+            self.submitted += u64::from(moves);
+            budget -= u64::from(moves);
+            let done = self.engine.dispatch(moves);
+            self.completions.push_back((self.submitted, done));
         }
+    }
+
+    fn n_bodies(&self) -> u64 {
+        self.setup.n_bodies as u64
+    }
+
+    /// The move at which `sweep` begins.
+    fn at_sweep(&self, sweep: u64) -> u64 {
+        sweep * self.n_bodies()
     }
 
     /// Folds in finished work, in order; true while any is outstanding.
@@ -280,10 +290,15 @@ impl DynamicRun {
             return Err(e.clone());
         }
         let settled = self.fold();
-        if let Err(e) = &settled {
-            self.failed = Some(e.clone());
+        self.latch(settled)
+    }
+
+    /// Keeps the first error, so a failed run stays failed.
+    fn latch<T>(&mut self, result: Result<T, DynamicsError>) -> Result<T, DynamicsError> {
+        if let Err(e) = &result {
+            self.failed.get_or_insert_with(|| e.clone());
         }
-        settled
+        result
     }
 
     fn fold(&mut self) -> Result<bool, DynamicsError> {
@@ -303,26 +318,48 @@ impl DynamicRun {
         Ok(!self.completions.is_empty() || !self.readbacks.is_empty())
     }
 
+    /// Blocks until outstanding GPU work has run, then settles; for native
+    /// drivers, which would otherwise spin on [`Self::settle`]. True while
+    /// any work is still outstanding.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait(&mut self) -> Result<bool, DynamicsError> {
+        if self.settle()? {
+            let waited = self.engine.wait();
+            self.latch(waited)?;
+        }
+        self.settle()
+    }
+
     pub fn progress(&self) -> DynamicProgress {
         let schedule = &self.setup.schedule;
-        let phase =
-            if self.observer.frames() == schedule.frames() && self.completed == schedule.end() {
-                Phase::Done
-            } else if self.completed < schedule.burn_in() {
-                Phase::BurnIn
-            } else {
-                Phase::Production
-            };
+        let completed = self.completed / self.n_bodies();
+        let phase = if self.observer.frames() == schedule.frames() && completed == schedule.end() {
+            Phase::Done
+        } else if completed < schedule.burn_in() {
+            Phase::BurnIn
+        } else {
+            Phase::Production
+        };
         DynamicProgress {
             phase,
-            submitted_sweeps: self.submitted,
-            completed_sweeps: self.completed,
-            time: self.completed as f64 * schedule.sweep_time(),
+            submitted_sweeps: self.submitted / self.n_bodies(),
+            completed_sweeps: completed,
+            time: completed as f64 * schedule.sweep_time(),
         }
     }
 
     pub fn report(&self) -> DynamicReport {
         self.observer.report(&self.setup)
+    }
+
+    /// Production's accepted squared steps per attempt over 3σ², for
+    /// translation and rotation (see `Observer::step_clock`); a diagnostic
+    /// beside the proposal clock, which alone times the run (I3).
+    pub fn step_clock(&self) -> Option<[f64; 2]> {
+        self.observer.step_clock()
     }
 
     /// The format-2 trajectory so far, if the spec asked for one.
@@ -347,7 +384,7 @@ impl DynamicRun {
     fn read_due_frame(&mut self) -> bool {
         let schedule = &self.setup.schedule;
         let due = self.next_frame < schedule.frames()
-            && schedule.frame(self.next_frame) == self.submitted
+            && self.at_sweep(schedule.frame(self.next_frame)) == self.submitted
             && self.readbacks.len() < MAX_PENDING_READBACKS;
         if due {
             self.readbacks.push_back(self.engine.read());
@@ -356,9 +393,10 @@ impl DynamicRun {
         due
     }
 
-    /// Sweeps to submit next: up to the next frame or the end, within the
-    /// budget, stopping one short of a frame that has no readback slot.
-    fn next_chunk(&self, budget: u64) -> Option<u32> {
+    /// Moves to dispatch next: up to the next frame or the end, within the
+    /// budget and a dispatch's watchdog bound, stopping one move short of a
+    /// frame that has no readback slot.
+    fn next_dispatch(&self, budget: u64) -> Option<u32> {
         if self.completions.len() >= MAX_OUTSTANDING_SUBMISSIONS {
             return None;
         }
@@ -369,8 +407,9 @@ impl DynamicRun {
         } else {
             schedule.end()
         };
-        let left = target - self.submitted;
-        let mut chunk = budget.min(left).min(u64::from(u32::MAX));
+        let left = self.at_sweep(target) - self.submitted;
+        let per_dispatch = self.engine.moves_per_dispatch();
+        let mut chunk = budget.min(left).min(per_dispatch).min(u64::from(u32::MAX));
         if frame_due && chunk == left && self.readbacks.len() >= MAX_PENDING_READBACKS {
             chunk -= 1;
         }

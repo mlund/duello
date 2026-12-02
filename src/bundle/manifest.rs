@@ -9,7 +9,7 @@ const PATH: &str = "manifest.json";
 const FORMAT: &str = "duello-session";
 /// Bumped on any layout or JSON shape change; readers refuse versions outside
 /// [`OLDEST_READ`]..=this.
-pub const FORMAT_VERSION: u32 = 11;
+pub const FORMAT_VERSION: u32 = 12;
 
 /// Oldest version still read. Version 9 also recorded a global spline cutoff,
 /// dropped on read: its stored tables were splined and shifted at that cutoff,

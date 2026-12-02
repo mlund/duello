@@ -24,7 +24,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
         }
         if lane == 0u { accepted = decide(sweep, i, copy); }
         let accept = workgroupUniformLoad(&accepted);
-        if accept == 1u && lane == 0u { commit(base + i); }
+        if accept == 1u && lane == 0u { commit(copy, base + i); }
         // Also an execution barrier: the next body sees this commit.
         storageBarrier();
     }

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod acceptance;
 #[cfg(test)]
-mod bench;
+pub(crate) mod bench;
 mod energy;
 mod energy_stats;
 mod equilibration;
@@ -21,6 +21,7 @@ mod step_tuner;
 pub(crate) mod test_tables;
 pub mod trajectory;
 
+pub(crate) use energy::{beta_of, min_box_length};
 pub use energy::{PairEnergy, PairValue};
 pub use energy_stats::{EnergyStats, EnergySummary};
 pub use equilibration::{Criteria, Equilibration, Status};

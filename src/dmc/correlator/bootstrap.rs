@@ -57,6 +57,21 @@ impl Resamples {
                 .and_then(|v| interval(v.iter().map(|v| v[i]).collect())),
         }))
     }
+
+    /// `f` on every draw; empty without draws.
+    pub fn map<T>(&self, f: impl Fn(&[Moments]) -> T) -> Vec<T> {
+        self.draws.iter().map(|m| f(m)).collect()
+    }
+}
+
+/// Standard deviation of per-draw values: a standard error. `None` if any
+/// draw has no value (dropping draws would narrow it) or under two draws.
+pub(super) fn spread(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    let values: Vec<f64> = values.into_iter().collect::<Option<_>>()?;
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let square = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
+    (values.len() > 1).then(|| (square / (n - 1.0)).sqrt())
 }
 
 fn interval(mut values: Vec<f64>) -> Option<[f64; 2]> {

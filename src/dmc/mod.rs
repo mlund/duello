@@ -9,6 +9,7 @@ mod report;
 mod run;
 mod spec;
 
+pub use correlator::WindowCheck;
 #[cfg(test)]
 pub(crate) use report::sample_record;
 pub use report::{DynamicRecord, DynamicReport, Estimate, ExperimentalView, Rescaled};

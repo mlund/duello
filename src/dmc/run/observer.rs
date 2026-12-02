@@ -16,10 +16,9 @@ use std::cell::RefCell;
 pub(super) struct Observer {
     correlator: Correlator,
     latest: Vec<Option<Frame>>,
-    /// Accepted and attempted moves, summed over copies, at production's
-    /// first frame and at the latest.
-    first: Option<[u64; 2]>,
-    last: [u64; 2],
+    /// Move tallies at production's first frame and at the latest.
+    first: Option<Tally>,
+    last: Tally,
     frames: u64,
     radius_of_gyration: f64,
     recorder: Option<Recorder>,
@@ -35,7 +34,7 @@ impl Observer {
             correlator: Correlator::new(setup.n_bodies, copies, setup.schedule.frame_interval())?,
             latest: vec![None; copies],
             first: None,
-            last: [0; 2],
+            last: Tally::default(),
             frames: 0,
             radius_of_gyration: radius_of_gyration(&setup.body),
             recorder: Recorder::new(setup, precision)?,
@@ -45,7 +44,7 @@ impl Observer {
 
     /// One readback: a frame of every copy at the same sweep.
     pub fn observe(&mut self, frames: Vec<DynamicFrame>) -> Result<(), DynamicsError> {
-        let mut tally = [0u64; 2];
+        let mut tally = Tally::default();
         for frame in &frames {
             // The kernel never leaves an overlap it starts free of (I7).
             if frame.old_overlaps > 0 {
@@ -55,8 +54,7 @@ impl Observer {
                 )));
             }
             self.correlator.observe(frame)?;
-            tally[0] += frame.accepted;
-            tally[1] += frame.attempted;
+            tally.add(frame);
         }
         if let Some(recorder) = &mut self.recorder {
             recorder.record(&frames)?;
@@ -84,10 +82,24 @@ impl Observer {
         self.recorder.as_ref().map(Recorder::bytes)
     }
 
-    fn acceptance(&self) -> Option<f64> {
+    /// Production's moves: the tallies since its first frame.
+    fn production(&self) -> Option<Tally> {
         let first = self.first?;
-        let attempted = self.last[1] - first[1];
-        (attempted > 0).then(|| (self.last[0] - first[0]) as f64 / attempted as f64)
+        (self.last.attempted > first.attempted).then(|| self.last - first)
+    }
+
+    fn acceptance(&self) -> Option<f64> {
+        self.production()
+            .map(|t| t.accepted as f64 / t.attempted as f64)
+    }
+
+    /// Accepted squared steps per attempt over the proposed 3σ², for
+    /// translation and rotation: what multiplies δt if the walk's own
+    /// variance sets the clock. Equals the acceptance only when acceptance
+    /// doesn't depend on step size.
+    pub fn step_clock(&self) -> Option<[f64; 2]> {
+        self.production()
+            .map(|t| t.steps.map(|s| s / (3.0 * t.attempted as f64)))
     }
 
     pub fn report(&self, setup: &Setup) -> DynamicReport {
@@ -110,6 +122,36 @@ impl Observer {
             concentration: setup.molarity() * setup.body.mass(),
         };
         report::build(&self.correlator.curves(), &facts)
+    }
+}
+
+/// Move counts and accepted squared steps (σ² units), summed over copies.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tally {
+    accepted: u64,
+    attempted: u64,
+    steps: [f64; 2],
+}
+
+impl std::ops::Sub for Tally {
+    type Output = Self;
+
+    fn sub(self, earlier: Self) -> Self {
+        Self {
+            accepted: self.accepted - earlier.accepted,
+            attempted: self.attempted - earlier.attempted,
+            steps: [0, 1].map(|k| self.steps[k] - earlier.steps[k]),
+        }
+    }
+}
+
+impl Tally {
+    fn add(&mut self, frame: &DynamicFrame) {
+        self.accepted += frame.accepted;
+        self.attempted += frame.attempted;
+        for (sum, step) in self.steps.iter_mut().zip(frame.accepted_steps) {
+            *sum += step;
+        }
     }
 }
 

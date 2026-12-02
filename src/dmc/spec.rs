@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 pub struct DynamicSpec {
     /// Independent copies, one GPU workgroup each. The bootstrap wants
     /// ≥ 20 (Maginn et al. 2019, §4.2.3); equilibrated frames are
-    /// replicated to fill them.
+    /// replicated to fill them. The default, 48, about fills an Apple M4:
+    /// twice 24's copies for some 10% more time per sweep.
     pub copies: usize,
     /// ns of dynamics before observing, so replicas of one start decorrelate.
     pub burn_in: f64,
@@ -37,7 +38,7 @@ pub struct DynamicSpec {
 impl Default for DynamicSpec {
     fn default() -> Self {
         Self {
-            copies: 24,
+            copies: 48,
             burn_in: 50.0,
             production: 500.0,
             frame_interval: 0.1,

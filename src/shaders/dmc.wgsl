@@ -121,10 +121,24 @@ fn crosses_contact(d: vec3<f32>) -> bool {
     return any(abs(trial_step) >= vec3<f32>(reach)) || dot(closest, closest) < contact * contact;
 }
 
-/// 64-bit counter as two u32 words.
-fn bump(at: u32) {
-    counters[at] += 1u;
-    if counters[at] == 0u { counters[at + 1u] += 1u; }
+/// Adds `x` to the 64-bit count held as (lo, hi) words at `at`.
+fn add_wide(at: u32, x: u32) {
+    let old = counters[at];
+    let sum = old + x;
+    counters[at] = sum;
+    if sum < old { counters[at + 1u] += 1u; }
+}
+
+/// Angle (rad) turning `a` into `b`; atan2 keeps small angles exact
+/// where acos of the dot product would not.
+fn turn_angle(a: vec4<f32>, b: vec4<f32>) -> f32 {
+    let d = icotable_qmul(b, vec4<f32>(-a.xyz, a.w));
+    return 2.0 * atan2(length(d.xyz), abs(d.w));
+}
+
+/// Fixed point; capped so one move can't wrap the low word's carry.
+fn fixed(x: f32) -> u32 {
+    return u32(round(min(x, 32768.0) * STEP_SCALE));
 }
 
 /// Lane 0: Metropolis on the summed change; counts the attempt.
@@ -132,15 +146,26 @@ fn decide(sweep: vec2<u32>, i: u32, copy: u32) -> u32 {
     let du = partial[0];
     let f = flags[0];
     let ok = (f & OVERLAP_NEW) == 0u && (du <= 0.0 || du < trial_threshold);
-    let at = 8u * copy;
-    bump(at + 2u);
-    if (f & OVERLAP_OLD) != 0u { bump(at + 4u); }
-    if ok { bump(at); }
+    let at = COUNTER_WORDS * copy;
+    add_wide(at + 2u, 1u);
+    if (f & OVERLAP_OLD) != 0u { add_wide(at + 4u, 1u); }
+    if ok { add_wide(at, 1u); }
     record(sweep, i, du, f, ok);
     return select(0u, 1u, ok);
 }
 
-fn commit(body: u32) {
+/// Lane 0: commits the trial pose and tallies the move as committed, not as
+/// proposed: a step lost to f32 rounding counts as nothing, and
+/// renormalisation adds turns of ~1e-7 rad, noise only for σ_r near that.
+/// A turn counts as the shorter way round (≤ π), as q and −q are one pose.
+fn commit(copy: u32, body: u32) {
+    let shift = params.box_length * vec3<f32>(trial_shift);
+    // Divided before squaring: σ² of a tiny step would underflow in f32.
+    let t = (trial_position - position_of(body) + shift) / params.translation_sigma;
+    let r = turn_angle(orientation_of(body), trial_orientation) / params.rotation_sigma;
+    let at = COUNTER_WORDS * copy + STEP_SLOT;
+    add_wide(at, fixed(dot(t, t)));
+    add_wide(at + 2u, fixed(r * r));
     poses[2u * body] = vec4<f32>(trial_position, 0.0);
     poses[2u * body + 1u] = trial_orientation;
     for (var k = 0u; k < 3u; k++) { images[3u * body + k] += trial_shift[k]; }

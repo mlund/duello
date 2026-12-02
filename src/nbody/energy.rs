@@ -25,35 +25,19 @@ impl PairEnergy {
     /// The table must be for identical bodies (exchange symmetry), and record
     /// the temperature it was made at.
     pub fn new(table: Table6DAdaptive<f32>) -> Result<Self> {
-        let meta = table
-            .metadata
-            .as_ref()
-            .ok_or_else(|| anyhow!("table has no metadata"))?;
-        let temperature = meta
-            .temperature
-            .ok_or_else(|| anyhow!("table has no generation temperature"))?;
-        ensure!(
-            meta.point_group == PointGroup::Exchange,
-            "table is not for identical bodies (point group {:?})",
-            meta.point_group
-        );
-        let beta = 1.0 / crate::thermal_energy(temperature);
+        let beta = beta_of(&table)?;
         Ok(Self { table, beta })
     }
 
-    /// The table, for packing onto the GPU.
+    /// The table, for GPU tests to pack.
+    #[cfg(test)]
     pub(crate) fn table(&self) -> &Table6DAdaptive<f32> {
         &self.table
     }
 
-    /// 1/kT in the table's energy unit; what Boltzmann interpolation uses.
-    pub(crate) fn beta(&self) -> f64 {
-        self.beta
-    }
-
     /// Below this the minimum image folds pairs back into the table's range.
     pub fn min_box_length(&self) -> f64 {
-        2.0 * self.table.rmax
+        min_box_length(&self.table)
     }
 
     /// Separation is `b − a`: icotable's `orient` places B there relative to A.
@@ -74,6 +58,30 @@ impl PairEnergy {
             mean_energy: pair.mean_energy * self.beta,
         })
     }
+}
+
+/// 1/kT of a table [`PairEnergy::new`] accepts, checked on a borrow so a
+/// GPU upload needn't copy a table that can be hundreds of MB.
+pub(crate) fn beta_of(table: &Table6DAdaptive<f32>) -> Result<f64> {
+    let meta = table
+        .metadata
+        .as_ref()
+        .ok_or_else(|| anyhow!("table has no metadata"))?;
+    let temperature = meta
+        .temperature
+        .ok_or_else(|| anyhow!("table has no generation temperature"))?;
+    ensure!(
+        meta.point_group == PointGroup::Exchange,
+        "table is not for identical bodies (point group {:?})",
+        meta.point_group
+    );
+    Ok(1.0 / crate::thermal_energy(temperature))
+}
+
+/// See [`PairEnergy::min_box_length`]; one rule for the CPU sampler and
+/// the GPU start check, which has only the table.
+pub(crate) fn min_box_length(table: &Table6DAdaptive<f32>) -> f64 {
+    2.0 * table.rmax
 }
 
 pub(super) fn minimum_image(d: crate::Vector3, box_length: f64) -> crate::Vector3 {

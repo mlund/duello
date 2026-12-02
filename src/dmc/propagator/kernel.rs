@@ -1,6 +1,6 @@
 //! WGSL source of the dynamic MC kernel, assembled from its parts.
 
-use super::budget::WORKGROUP_SIZE;
+use super::budget::{COUNTER_WORDS, WORKGROUP_SIZE};
 use crate::backend::gpu_context::Binding;
 use std::fmt::Write;
 
@@ -130,11 +130,19 @@ pub(super) enum Entry {
 
 /// Counter word, after the three 64-bit tallies, that the audit writes.
 pub(super) const AUDIT_SLOT: usize = 6;
+/// First counter word of the accepted squared steps: translation as a
+/// 64-bit count here, rotation in the two words after.
+pub(super) const STEP_SLOT: usize = 8;
+/// Fixed-point units per σ² in the step tallies: exact sums of 64 bits,
+/// where f32 would stop adding small steps to a long run's total.
+pub(super) const STEP_SCALE: f64 = 65_536.0;
 
 /// The kernel for a table whose energies span `chunks` bindings.
 pub(super) fn source(chunks: u32, mode: Mode, entry: Entry) -> String {
     let mut out = format!(
-        "const LANES: u32 = {WORKGROUP_SIZE}u;\nconst AUDIT_SLOT: u32 = {AUDIT_SLOT}u;\n{PARAMS}"
+        "const LANES: u32 = {WORKGROUP_SIZE}u;\nconst AUDIT_SLOT: u32 = {AUDIT_SLOT}u;\n\
+         const COUNTER_WORDS: u32 = {COUNTER_WORDS}u;\nconst STEP_SLOT: u32 = {STEP_SLOT}u;\n\
+         const STEP_SCALE: f32 = {STEP_SCALE:?};\n{PARAMS}"
     );
     for (i, slot) in slots(chunks, mode).iter().enumerate() {
         let space = match slot.kind {
