@@ -20,7 +20,7 @@
 /// Used internally by the Reference backend for exact (non-splined) evaluation.
 pub mod cpu;
 mod gpu;
-mod gpu_context;
+pub(crate) mod gpu_context;
 pub mod grid;
 mod simd;
 #[cfg(test)]

@@ -34,6 +34,11 @@ impl AllAtom {
         Ok(Self { atoms })
     }
 
+    /// The atoms in the body's frame.
+    pub(crate) fn atoms(&self) -> &[Atom] {
+        &self.atoms
+    }
+
     /// The atoms with the body rotated and shifted to `pose`.
     pub fn place(&self, pose: &Pose) -> Vec<Atom> {
         self.atoms
@@ -113,15 +118,20 @@ fn model_lines(out: &mut String, model: &[Vec<Atom>; 2]) {
     }
 }
 
-/// Fixed columns per the PDB format, which viewers read by position: fields
-/// are cut to width and serials wrap within 1..=99999.
-fn atom_line(out: &mut String, serial: usize, chain: &str, a: &Atom) {
-    // Two-letter elements (Ca, Zn) start in column 13 so " CA " stays an α-carbon.
-    let name = if a.name.len() >= 4 || a.element.len() == 2 {
+/// The PDB atom-name field, columns 13–16. Two-letter elements (Ca, Zn) start
+/// in column 13 so " CA " stays an α-carbon, which readers by position rely on.
+pub(crate) fn pdb_atom_name(a: &Atom) -> String {
+    if a.name.len() >= 4 || a.element.len() == 2 {
         format!("{:<4}", fit(&a.name, 4))
     } else {
         format!(" {:<3}", fit(&a.name, 3))
-    };
+    }
+}
+
+/// Fixed columns per the PDB format, which viewers read by position: fields
+/// are cut to width and serials wrap within 1..=99999.
+fn atom_line(out: &mut String, serial: usize, chain: &str, a: &Atom) {
+    let name = pdb_atom_name(a);
     writeln!(
         out,
         "{:<6}{:>5} {name} {:>3} {chain}{:>4}{:1}   {:8.3}{:8.3}{:8.3}  1.00  0.00          {:>2}",
@@ -147,28 +157,14 @@ fn fit(s: &str, width: usize) -> &str {
 mod tests {
     use super::*;
     use crate::archive::CgBody;
+    use crate::backend::test_support::scanned_body;
     use crate::nbody::{trajectory::expand, Pose};
-    use crate::system::{CgOptions, PairSpec, PairSystem, Source};
+    use crate::system::Source;
     use crate::{UnitQuaternion, Vector3};
-    use faunus::interatomic::coulomb::{Medium, Salt};
     use std::path::PathBuf;
 
     fn cif() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/calvados3/2CDS.cif")
-    }
-
-    /// The body a scan of `source` uses: coarse-grained, titrated and centred.
-    fn scanned_body(source: Source, chains: &[String]) -> CgBody {
-        let system = PairSystem::load(PairSpec {
-            a: source,
-            b: None,
-            top: None,
-            chains: [chains, &[]],
-            cg: CgOptions::default(),
-            medium: &Medium::salt_water(298.15, Salt::SodiumChloride, 0.1),
-        })
-        .unwrap();
-        CgBody::new(&system.ref_a, system.topology.atomkinds())
     }
 
     fn pose() -> Pose {

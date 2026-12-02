@@ -33,6 +33,21 @@ pub fn physical_table(energy: impl Fn(&Pose, &Pose) -> f64) -> Table6DAdaptive<f
     })
 }
 
+/// Zero everywhere from 1e-3 Å: an ideal gas, since bodies practically
+/// never come that close.
+pub fn ideal_gas() -> Table6DAdaptive<f32> {
+    let mut builder =
+        AdaptiveBuilder::new(1e-3, 2.001, 1.0, std::f64::consts::TAU / 4.0, 1, 1e-9, 0.4);
+    for ri in 0..builder.n_r() {
+        let n_v = builder.current_n_vertices();
+        for oi in 0..builder.n_omega() {
+            builder.set_slab(ri, oi, &vec![0.0; n_v * n_v]);
+        }
+        builder.finish_r_slice(ri);
+    }
+    with_metadata(builder.build())
+}
+
 fn table_in_omega(
     omega_bins: usize,
     max_n_div: usize,
@@ -57,7 +72,11 @@ fn table_in_omega(
         }
         builder.finish_r_slice(ri);
     }
-    let mut table = builder.build();
+    with_metadata(builder.build())
+}
+
+/// Identical bodies at 298.15 K, as `PairEnergy` requires.
+fn with_metadata(mut table: Table6DAdaptive<f32>) -> Table6DAdaptive<f32> {
     table.metadata = Some(TableMetadata {
         tail_terms: vec![],
         charges: None,

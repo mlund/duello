@@ -1,6 +1,7 @@
 //! Shared fixtures for backend tests: lysozyme pairs scored by the exact CPU path.
 
 use super::{cpu::CpuBackend, PoseParams};
+use crate::archive::CgBody;
 use crate::energy::{CoulombParams, PairMatrix, SplinedPotentials};
 use crate::structure::Structure;
 use crate::system::{CgOptions, PairSpec, PairSystem, Source};
@@ -76,6 +77,25 @@ pub fn bead(id: usize) -> Structure {
 
 fn calvados_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/calvados3")
+}
+
+/// A tracked file in `examples/calvados3`.
+pub fn example_path(name: &str) -> PathBuf {
+    calvados_dir().join(name)
+}
+
+/// The body a scan of `source` uses: coarse-grained, titrated and centred.
+pub fn scanned_body(source: Source, chains: &[String]) -> CgBody {
+    let system = PairSystem::load(PairSpec {
+        a: source,
+        b: None,
+        top: None,
+        chains: [chains, &[]],
+        cg: CgOptions::default(),
+        medium: &Medium::salt_water(298.15, Salt::SodiumChloride, 0.1),
+    })
+    .unwrap();
+    CgBody::new(&system.ref_a, system.topology.atomkinds())
 }
 
 /// The CLAUDE.md benchmark system: 2CDS × 2CDS, 20 mM NaCl.

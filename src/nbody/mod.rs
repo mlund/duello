@@ -18,7 +18,7 @@ mod sampler;
 mod scattering;
 mod step_tuner;
 #[cfg(test)]
-mod test_tables;
+pub(crate) mod test_tables;
 pub mod trajectory;
 
 pub use energy::{PairEnergy, PairValue};

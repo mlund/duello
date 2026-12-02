@@ -111,7 +111,12 @@ impl GpuContext {
         })
     }
 
-    fn init_buffer(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    pub fn init_buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
         self.device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -278,6 +283,68 @@ impl GpuContext {
         read_staging(&f.staging)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
+    )]
+    /// The buffers' contents, concatenated, after all submitted work; an
+    /// error rather than a panic, since browsers can lose the device. Each
+    /// buffer needs `COPY_SRC`.
+    pub async fn read_buffers(&self, buffers: &[&wgpu::Buffer]) -> anyhow::Result<Vec<u8>> {
+        let size = buffers.iter().map(|b| b.size()).sum();
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let submission = {
+            let _lock = self.submit_lock.lock().unwrap();
+            self.submit_encoded(|encoder| {
+                let mut offset = 0;
+                for b in buffers {
+                    encoder.copy_buffer_to_buffer(b, 0, &staging, offset, b.size());
+                    offset += b.size();
+                }
+            })
+        };
+        let (sender, mapped) = futures_channel::oneshot::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = sender.send(r);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        mapped.await??;
+        let bytes = staging
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .to_vec();
+        staging.unmap();
+        Ok(bytes)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
+    )]
+    /// Catches allocation and validation failures from here until
+    /// [`ErrorScopes::pop`], instead of losing the device: WebGPU can't
+    /// report free memory up front.
+    pub fn error_scopes(&self) -> ErrorScopes {
+        let out_of_memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        ErrorScopes {
+            out_of_memory,
+            invalid,
+        }
+    }
+
     fn submit_encoded(
         &self,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
@@ -296,6 +363,42 @@ impl GpuContext {
                 timeout: None,
             })
             .unwrap();
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
+)]
+/// Open error scopes; see [`GpuContext::error_scopes`].
+pub(crate) struct ErrorScopes {
+    out_of_memory: wgpu::ErrorScopeGuard,
+    invalid: wgpu::ErrorScopeGuard,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
+)]
+/// Why work inside [`ErrorScopes`] failed.
+#[derive(Debug)]
+pub(crate) enum ScopeError {
+    OutOfMemory(wgpu::Error),
+    Invalid(wgpu::Error),
+}
+
+impl ErrorScopes {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
+    )]
+    /// Scopes pop in reverse order; out-of-memory wins, as the likelier cause.
+    pub async fn pop(self) -> Result<(), ScopeError> {
+        let invalid = self.invalid.pop().await;
+        if let Some(e) = self.out_of_memory.pop().await {
+            return Err(ScopeError::OutOfMemory(e));
+        }
+        invalid.map_or(Ok(()), |e| Err(ScopeError::Invalid(e)))
     }
 }
 

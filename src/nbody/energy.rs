@@ -41,6 +41,16 @@ impl PairEnergy {
         Ok(Self { table, beta })
     }
 
+    /// The table, for packing onto the GPU.
+    pub(crate) fn table(&self) -> &Table6DAdaptive<f32> {
+        &self.table
+    }
+
+    /// 1/kT in the table's energy unit; what Boltzmann interpolation uses.
+    pub(crate) fn beta(&self) -> f64 {
+        self.beta
+    }
+
     /// Below this the minimum image folds pairs back into the table's range.
     pub fn min_box_length(&self) -> f64 {
         2.0 * self.table.rmax

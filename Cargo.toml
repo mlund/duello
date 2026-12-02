@@ -13,7 +13,7 @@ keywords = ["pairwise_interaction", "bioinformatics", "virial_coefficient", "dis
 
 [features]
 default = ["cli"]
-cli = ["rayon", "indicatif", "clap", "pretty_env_logger", "textplots", "nu-ansi-term"]
+cli = ["hydrocrab/parallel", "rayon", "indicatif", "clap", "pretty_env_logger", "textplots", "nu-ansi-term"]
 
 [dependencies]
 anyhow = "1.0"
@@ -37,13 +37,16 @@ flate2 = {version = "1.0", default-features = false}
 textplots = { version = "0.8", optional = true }
 rgb = "0.8"
 nu-ansi-term = { version = "0.50", optional = true }
-icotable = { git = "https://github.com/mlund/icotable.git" }
+icotable = { git = "https://github.com/mlund/icotable.git", rev = "aea0dd2" }
 num-traits = "0.2"
 rand = {version = "0.8", default-features = false}
 rand_pcg = "0.3"
 pripps = { git = "https://github.com/mlund/pripps.git", default-features = false, features = ["gpu"] }
 get-size = {version = "0.1", features = ["derive"], default-features = false}
 physical_constants = "0.5"
+thiserror = "2"
+# D_t, D_r for dynamic MC; `parallel` (rayon) only via `cli`, so wasm builds.
+hydrocrab = { git = "https://github.com/mlund/hydrocrab.git", rev = "23366eb", default-features = false }
 serde_json = {version = "1.0.137", default-features = false, features = ["std", "float_roundtrip"]}
 zip = { version = "9.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 web-time = "1.1"
