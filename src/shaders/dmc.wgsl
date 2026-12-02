@@ -20,6 +20,21 @@ var<workgroup> trial_orientation: vec4<f32>;
 var<workgroup> trial_shift: vec3<i32>;
 var<workgroup> trial_step: vec3<f32>;
 var<workgroup> trial_threshold: f32;
+var<workgroup> accepted: u32;
+
+// Current pair energies, per copy an N×N matrix then an N-entry row staging
+// the trial move's energies until the verdict. Each pair's entry is the
+// energy of the poses now stored: filled by the start audit, rewritten on
+// every commit, so a move looks up only its trial pose.
+const CACHED_REPULSIVE: f32 = 3.0e38;
+
+fn cache_base(copy: u32) -> u32 {
+    return copy * params.n_bodies * (params.n_bodies + 1u);
+}
+
+fn cached(v: IcotableValue) -> f32 {
+    return select(v.energy, CACHED_REPULSIVE, v.repulsive == 1u);
+}
 
 const OVERLAP_NEW: u32 = 1u;
 const OVERLAP_OLD: u32 = 2u;
@@ -39,6 +54,16 @@ fn minimum_image(d: vec3<f32>) -> vec3<f32> {
 /// As PairEnergy::energy: separation b − a under minimum image.
 fn pair(pa: vec3<f32>, qa: vec4<f32>, pb: vec3<f32>, qb: vec4<f32>) -> IcotableValue {
     return icotable_pair_energy(minimum_image(pb - pa), qa, qb, params.beta);
+}
+
+/// `pair` with the lower-indexed body first. A legacy table's two orders
+/// round differently, so a fixed order makes each pair's energy a function
+/// of the poses alone, not of which body moved; the cache then holds
+/// exactly what a fresh lookup gives. Arguments are selected, not branched
+/// on: lanes disagree on the order, and a branch would run both lookups.
+fn ordered_pair(i: u32, pi: vec3<f32>, qi: vec4<f32>, j: u32, pj: vec3<f32>, qj: vec4<f32>) -> IcotableValue {
+    let swap = j < i;
+    return pair(select(pi, pj, swap), select(qi, qj, swap), select(pj, pi, swap), select(qj, qi, swap));
 }
 
 /// Draws for (sweep, body, copy) depend on nothing else, so chunking and
@@ -82,18 +107,31 @@ struct Share {
     flags: u32,
 }
 
-/// This lane's share of i's energy change and overlap flags.
-fn lane_sum(lane: u32, i: u32, base: u32) -> Share {
+/// This lane's share of i's energy change and overlap flags. With the pair
+/// cache, the current energies come from it and the trial ones are staged
+/// for `store_row`; without it, both are looked up.
+fn lane_sum(lane: u32, i: u32, copy: u32) -> Share {
+    let n = params.n_bodies;
+    let base = copy * n;
+    let row = cache_base(copy) + i * n;
+    let staged = cache_base(copy) + n * n;
     let pi = position_of(base + i);
     let qi = orientation_of(base + i);
     var du = 0.0;
     var f = 0u;
-    for (var j = lane; j < params.n_bodies; j += LANES) {
+    for (var j = lane; j < n; j += LANES) {
         if j == i { continue; }
         let pj = position_of(base + j);
         let qj = orientation_of(base + j);
-        let current = pair(pi, qi, pj, qj);
-        let trial = pair(trial_position, trial_orientation, pj, qj);
+        let trial = ordered_pair(i, trial_position, trial_orientation, j, pj, qj);
+        var current: IcotableValue;
+        if PAIR_CACHE {
+            let c = pair_cache[row + j];
+            current = IcotableValue(c, select(0u, 1u, c >= CACHED_REPULSIVE));
+            pair_cache[staged + j] = cached(trial);
+        } else {
+            current = ordered_pair(i, pi, qi, j, pj, qj);
+        }
         let blocked = trial.repulsive == 1u || crosses_contact(pj - pi);
         f |= select(0u, OVERLAP_NEW, blocked) | select(0u, OVERLAP_OLD, current.repulsive == 1u);
         if current.repulsive == 0u && trial.repulsive == 0u {
@@ -101,6 +139,18 @@ fn lane_sum(lane: u32, i: u32, base: u32) -> Share {
         }
     }
     return Share(du, f);
+}
+
+/// After a commit: this lane's staged trial energies become row and column i.
+fn store_row(lane: u32, i: u32, copy: u32) {
+    let n = params.n_bodies;
+    let c = cache_base(copy);
+    for (var j = lane; j < n; j += LANES) {
+        if j == i { continue; }
+        let v = pair_cache[c + n * n + j];
+        pair_cache[c + i * n + j] = v;
+        pair_cache[c + j * n + i] = v;
+    }
 }
 
 /// Whether the straight step from i's pose passes within contact of any

@@ -97,6 +97,7 @@ fn slots(chunks: u32, mode: Mode) -> Vec<Slot> {
         slot("poses".into(), "array<vec4<f32>>", Binding::ReadWrite),
         slot("images".into(), "array<i32>", Binding::ReadWrite),
         slot("counters".into(), "array<u32>", Binding::ReadWrite),
+        slot("pair_cache".into(), "array<f32>", Binding::ReadWrite),
         slot("params".into(), "Params", Binding::Uniform),
     ]);
     match mode {
@@ -137,10 +138,12 @@ pub(super) const STEP_SLOT: usize = 8;
 /// where f32 would stop adding small steps to a long run's total.
 pub(super) const STEP_SCALE: f64 = 65_536.0;
 
-/// The kernel for a table whose energies span `chunks` bindings.
-pub(super) fn source(chunks: u32, mode: Mode, entry: Entry) -> String {
+/// The kernel for a table whose energies span `chunks` bindings, reading
+/// current pair energies from the cache when `pair_cache`.
+pub(super) fn source(chunks: u32, pair_cache: bool, mode: Mode, entry: Entry) -> String {
     let mut out = format!(
-        "const LANES: u32 = {WORKGROUP_SIZE}u;\nconst AUDIT_SLOT: u32 = {AUDIT_SLOT}u;\n\
+        "const PAIR_CACHE: bool = {pair_cache};\n\
+         const LANES: u32 = {WORKGROUP_SIZE}u;\nconst AUDIT_SLOT: u32 = {AUDIT_SLOT}u;\n\
          const COUNTER_WORDS: u32 = {COUNTER_WORDS}u;\nconst STEP_SLOT: u32 = {STEP_SLOT}u;\n\
          const STEP_SCALE: f32 = {STEP_SCALE:?};\n{PARAMS}"
     );

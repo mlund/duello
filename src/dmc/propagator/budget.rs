@@ -62,12 +62,13 @@ pub(in crate::dmc) const MAX_PENDING_READBACKS: usize = 2;
 pub(super) const PARAMS_BYTES: u64 = std::mem::size_of::<super::kernel::Params>() as u64;
 /// Threads per copy's workgroup.
 pub(super) const WORKGROUP_SIZE: u32 = 128;
-/// Per-lane partial sums and flags, plus five trial variables (dmc.wgsl's
+/// Per-lane partial sums and flags, plus six trial variables (dmc.wgsl's
 /// workgroup variables). vec3 aligns to 16 bytes, and a backend may pad
 /// each scalar too, so each trial variable counts as 16.
-const WORKGROUP_STORAGE_BYTES: u32 = 2 * WORKGROUP_SIZE * 4 + 5 * 16;
-/// Bindings besides the energy chunks: words, poses, images, counters.
-pub(super) const OTHER_STORAGE_BINDINGS: u32 = 4;
+const WORKGROUP_STORAGE_BYTES: u32 = 2 * WORKGROUP_SIZE * 4 + 6 * 16;
+/// Bindings besides the energy chunks: words, poses, images, counters,
+/// pair cache.
+pub(super) const OTHER_STORAGE_BINDINGS: u32 = 5;
 /// Per body: position and quaternion as two vec4<f32>.
 pub(super) const POSE_BYTES: usize = 32;
 /// Per body: three i32 image counts.
@@ -99,18 +100,23 @@ pub(super) struct Layout {
     pub poses_bytes: u64,
     pub images_bytes: u64,
     pub counters_bytes: u64,
+    /// Current pair energies, or 0 when the cache doesn't fit one binding
+    /// and moves look both poses up.
+    pub pair_cache_bytes: u64,
     pub staging_bytes: u64,
     pub total_bytes: u64,
 }
 
 /// The pipeline for `n_bodies` × `copies` with `table`, in f16 when asked or
-/// when f32 can't fit; otherwise which limit it breaks.
+/// when f32 can't fit, with the pair cache when allowed and it fits one
+/// binding; otherwise which limit it breaks.
 pub(super) fn budget(
     table: TableSize,
     n_bodies: usize,
     copies: usize,
     limits: &wgpu::Limits,
     half: bool,
+    pair_cache: bool,
 ) -> Result<Layout, DynamicsError> {
     check_dispatch(n_bodies, copies, limits)?;
     let binding = binding_limit(limits);
@@ -119,6 +125,13 @@ pub(super) fn budget(
     let poses_bytes = fits("poses", POSE_BYTES as u64 * state, binding)?;
     let images_bytes = fits("images", IMAGE_BYTES as u64 * state, binding)?;
     let counters_bytes = fits("counters", COUNTER_BYTES * copies as u64, binding)?;
+    // N² per copy: past one binding, a cache-less kernel still runs.
+    let cache = pair_cache_bytes(n_bodies, copies);
+    let pair_cache_bytes = if pair_cache && cache <= binding {
+        cache
+    } else {
+        0
+    };
     let readback = poses_bytes + images_bytes + counters_bytes;
     fits("readback", readback, limits.max_buffer_size)?;
     let chunk_words = binding / 4;
@@ -138,8 +151,9 @@ pub(super) fn budget(
         poses_bytes,
         images_bytes,
         counters_bytes,
+        pair_cache_bytes,
         staging_bytes,
-        total_bytes: table_bytes + readback + staging_bytes + PARAMS_BYTES,
+        total_bytes: table_bytes + readback + pair_cache_bytes + staging_bytes + PARAMS_BYTES,
     })
 }
 
@@ -190,6 +204,12 @@ fn check_dispatch(
     Ok(())
 }
 
+/// Per copy, an f32 per ordered pair plus a staging row (dmc.wgsl).
+pub(super) fn pair_cache_bytes(n_bodies: usize, copies: usize) -> u64 {
+    let n = n_bodies as u64;
+    4 * n * (n + 1) * copies as u64
+}
+
 /// Largest single binding, whole u32 words.
 fn binding_limit(limits: &wgpu::Limits) -> u64 {
     let binding = limits
@@ -235,17 +255,17 @@ mod tests {
 
     /// 1000 table words and 50 M f32 energies (200 MB): two 128 MiB chunks
     /// under WebGPU's defaults, one under 1 GiB; bindings are words + chunks
-    /// + poses + images + counters.
+    /// + poses + images + counters + pair cache.
     #[test]
     fn energies_split_into_binding_sized_chunks() {
         let table = TableSize {
             words: 1000,
             energies_f32: 50_000_000,
         };
-        let layout = budget(table, 200, 24, &webgpu_defaults(), false).unwrap();
+        let layout = budget(table, 200, 24, &webgpu_defaults(), false, true).unwrap();
         assert_eq!(layout.precision, Precision::F32);
         assert_eq!(layout.energy_chunks, 2); // ⌈200e6 / 134_217_728⌉
-        assert_eq!(layout.storage_bindings, 6);
+        assert_eq!(layout.storage_bindings, 7);
         assert_eq!(layout.poses_bytes, 32 * 200 * 24);
         assert_eq!(layout.images_bytes, 12 * 200 * 24);
         assert_eq!(layout.counters_bytes, 48 * 24);
@@ -255,10 +275,40 @@ mod tests {
             layout.staging_bytes,
             MAX_PENDING_READBACKS as u64 * readback
         );
-        let total = layout.table_bytes + readback + layout.staging_bytes + PARAMS_BYTES;
+        assert_eq!(layout.pair_cache_bytes, 4 * 200 * 201 * 24);
+        let total = layout.table_bytes
+            + readback
+            + layout.pair_cache_bytes
+            + layout.staging_bytes
+            + PARAMS_BYTES;
         assert_eq!(layout.total_bytes, total);
-        let roomy = budget(table, 200, 24, &one_gib(), false).unwrap();
+        let roomy = budget(table, 200, 24, &one_gib(), false, true).unwrap();
         assert_eq!((roomy.precision, roomy.energy_chunks), (Precision::F32, 1));
+    }
+
+    /// The cache is N² per copy: left out when not asked for or when it
+    /// outgrows one binding, so the run still fits; never counted when out.
+    #[test]
+    fn pair_cache_left_out_when_off_or_oversize() {
+        let table = TableSize {
+            words: 1000,
+            energies_f32: 1000,
+        };
+        let on = budget(table, 200, 24, &webgpu_defaults(), false, true).unwrap();
+        let off = budget(table, 200, 24, &webgpu_defaults(), false, false).unwrap();
+        assert_eq!(on.pair_cache_bytes, pair_cache_bytes(200, 24));
+        assert_eq!(off.pair_cache_bytes, 0);
+        assert_eq!(on.total_bytes - off.total_bytes, on.pair_cache_bytes);
+        // 4 · 2000 · 2001 · 10 B = 160 MB > 128 MiB: poses fit, the cache doesn't.
+        let big = budget(table, 2000, 10, &webgpu_defaults(), false, true).unwrap();
+        assert_eq!(big.pair_cache_bytes, 0);
+        let edge = webgpu_defaults().max_storage_buffer_binding_size;
+        let n = 100;
+        let copies = (edge / pair_cache_bytes(n, 1)) as usize;
+        let fits = budget(table, n, copies, &webgpu_defaults(), false, true).unwrap();
+        assert_eq!(fits.pair_cache_bytes, pair_cache_bytes(n, copies));
+        let over = budget(table, n, copies + 1, &webgpu_defaults(), false, true).unwrap();
+        assert_eq!(over.pair_cache_bytes, 0);
     }
 
     /// Every move once, in order, and no dispatch makes one copy evaluate
@@ -316,12 +366,12 @@ mod tests {
             max_buffer_size: 1 << 34,
             ..wgpu::Limits::default()
         };
-        let err = budget(table, n, copies, &roomy, false).err();
+        let err = budget(table, n, copies, &roomy, false, true).err();
         assert!(
             matches!(&err, Some(DynamicsError::Budget { what, .. }) if what.contains("move")),
             "{err:?}"
         );
-        assert!(budget(table, n, copies - 1, &roomy, false).is_ok());
+        assert!(budget(table, n, copies - 1, &roomy, false, true).is_ok());
     }
 
     /// 200 MB of f32 energies halve to 100 MB in f16: one chunk.
@@ -331,7 +381,7 @@ mod tests {
             words: 1000,
             energies_f32: 50_000_000,
         };
-        let layout = budget(table, 200, 24, &webgpu_defaults(), true).unwrap();
+        let layout = budget(table, 200, 24, &webgpu_defaults(), true, true).unwrap();
         assert_eq!(
             (layout.precision, layout.energy_chunks),
             (Precision::F16, 1)
@@ -347,7 +397,7 @@ mod tests {
             words: 1000,
             energies_f32: 300_000_000,
         };
-        let err = budget(table, 200, 24, &webgpu_defaults(), false).unwrap_err();
+        let err = budget(table, 200, 24, &webgpu_defaults(), false, true).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what == "storage bindings"),
             "{err:?}"
@@ -362,7 +412,7 @@ mod tests {
             words: 1000,
             energies_f32: 150_000_000,
         };
-        let layout = budget(table, 200, 24, &webgpu_defaults(), false).unwrap();
+        let layout = budget(table, 200, 24, &webgpu_defaults(), false, true).unwrap();
         assert_eq!(
             (layout.precision, layout.energy_chunks),
             (Precision::F16, 3)
@@ -376,7 +426,7 @@ mod tests {
             words: 1000,
             energies_f32: 1000,
         };
-        let err = budget(table, 100_000, 64, &webgpu_defaults(), false).unwrap_err();
+        let err = budget(table, 100_000, 64, &webgpu_defaults(), false, true).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what == "poses"),
             "{err:?}"
@@ -390,7 +440,7 @@ mod tests {
             words: 150 * MIB / 4 * 4,
             energies_f32: 1000,
         };
-        let err = budget(table, 200, 24, &webgpu_defaults(), false).unwrap_err();
+        let err = budget(table, 200, 24, &webgpu_defaults(), false, true).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what == "table"),
             "{err:?}"
@@ -404,7 +454,7 @@ mod tests {
             words: 1000,
             energies_f32: 1000,
         };
-        let err = budget(table, 2, 70_000, &webgpu_defaults(), false).unwrap_err();
+        let err = budget(table, 2, 70_000, &webgpu_defaults(), false, true).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what == "copies"),
             "{err:?}"
@@ -424,8 +474,8 @@ mod tests {
             ..one_gib()
         };
         let copies = MAX_MOVES_PER_DISPATCH as usize;
-        assert!(budget(table, 1, copies, &wide, false).is_ok());
-        let err = budget(table, 1, copies + 1, &wide, false).unwrap_err();
+        assert!(budget(table, 1, copies, &wide, false, true).is_ok());
+        let err = budget(table, 1, copies + 1, &wide, false, true).unwrap_err();
         assert!(
             matches!(&err, DynamicsError::Budget { what, .. } if what.contains("move")),
             "{err:?}"
