@@ -20,7 +20,6 @@ var<workgroup> trial_orientation: vec4<f32>;
 var<workgroup> trial_shift: vec3<i32>;
 var<workgroup> trial_step: vec3<f32>;
 var<workgroup> trial_threshold: f32;
-var<workgroup> accepted: u32;
 
 const OVERLAP_NEW: u32 = 1u;
 const OVERLAP_OLD: u32 = 2u;

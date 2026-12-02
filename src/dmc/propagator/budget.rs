@@ -62,10 +62,10 @@ pub(in crate::dmc) const MAX_PENDING_READBACKS: usize = 2;
 pub(super) const PARAMS_BYTES: u64 = std::mem::size_of::<super::kernel::Params>() as u64;
 /// Threads per copy's workgroup.
 pub(super) const WORKGROUP_SIZE: u32 = 128;
-/// Per-lane partial sums and flags, plus six trial variables (dmc.wgsl's
+/// Per-lane partial sums and flags, plus five trial variables (dmc.wgsl's
 /// workgroup variables). vec3 aligns to 16 bytes, and a backend may pad
 /// each scalar too, so each trial variable counts as 16.
-const WORKGROUP_STORAGE_BYTES: u32 = 2 * WORKGROUP_SIZE * 4 + 6 * 16;
+const WORKGROUP_STORAGE_BYTES: u32 = 2 * WORKGROUP_SIZE * 4 + 5 * 16;
 /// Bindings besides the energy chunks: words, poses, images, counters.
 pub(super) const OTHER_STORAGE_BINDINGS: u32 = 4;
 /// Per body: position and quaternion as two vec4<f32>.
