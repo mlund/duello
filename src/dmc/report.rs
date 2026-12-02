@@ -56,11 +56,8 @@ pub struct DynamicReport {
     pub lag: Vec<f64>,
     pub msd: Vec<f64>,
     /// Per lag, local ⅙ dMSD/dτ (Å²/ns) and log-log slope of the MSD: the
-    /// curves that place the Einstein window. Empty from format 11, which
-    /// predates them.
-    #[serde(default)]
+    /// curves that place the Einstein window.
     pub d_eff: Vec<Option<f64>>,
-    #[serde(default)]
     pub msd_slope: Vec<Option<f64>>,
     pub c1: Vec<f64>,
     pub c2: Vec<f64>,
@@ -75,16 +72,9 @@ pub struct DynamicReport {
     /// First and last lag of the Einstein fit, ns.
     pub fit_window: Option<[f64; 2]>,
     /// Whether that window is long-time diffusion; see [`WindowCheck`].
-    /// `None` from format 11, whose window rule had no such check.
-    #[serde(default)]
     pub window_check: Option<WindowCheck>,
     /// D_t, Å²/ns, with the window's start doubled.
-    #[serde(default)]
     pub window_start_doubled: Option<Estimate>,
-    /// Format 11's D_t with the window starting half a decade earlier and
-    /// later. Kept so a resave isn't lossy; new runs leave it `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_sensitivity: Option<[Option<f64>; 2]>,
     /// √MSD at the longest lag over the body's radius of gyration.
     pub rms_over_rg: Option<f64>,
     /// τ₁ and τ₂ of ⟨P₁⟩ and ⟨P₂⟩, ns.
@@ -209,7 +199,6 @@ pub(super) fn build(curves: &Curves, facts: &Facts) -> DynamicReport {
         window_check: translation.map(|t| t.check),
         window_start_doubled: translation
             .and_then(|t| t.start_doubled.as_ref().map(Estimate::from)),
-        window_sensitivity: None,
         rms_over_rg: lags
             .last()
             .filter(|_| facts.radius_of_gyration > 0.0)
