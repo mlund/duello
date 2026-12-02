@@ -20,6 +20,8 @@ pub struct TablePose {
     /// Mesh directions of the two vertices; an index alone means nothing
     /// without the mesh level of its R-bin.
     directions: [Vector3; 2],
+    /// The table's convention, so `b_pose` places B where the entry was computed.
+    twist: icotable::Twist,
 }
 
 /// The `n` lowest-energy states, sorted by energy. Repulsive states store no
@@ -132,17 +134,24 @@ impl TablePose {
             omega: oi as f64 * omega_step(settings.subdivision, settings.max_ndiv),
             energy: energy / crate::thermal_energy(settings.temperature),
             directions: [level.direction(vi), level.direction(vj)],
+            twist: icotable::lookup::Lookup6D::twist(table),
         }
     }
 
     /// A pose anywhere, not only on the table's grid.
     #[cfg(test)]
-    pub(crate) fn off_grid(r: f64, omega: f64, directions: [Vector3; 2]) -> Self {
+    pub(crate) fn off_grid(
+        twist: icotable::Twist,
+        r: f64,
+        omega: f64,
+        directions: [Vector3; 2],
+    ) -> Self {
         Self {
             r,
             omega,
             energy: 0.0,
             directions,
+            twist,
         }
     }
 
@@ -159,10 +168,11 @@ impl TablePose {
         }
     }
 
-    /// Where B goes; A stays as stored, since `orient` never rotates it.
+    /// Where B goes, in the table's twist; A stays as stored, since neither
+    /// twist rotates it.
     pub fn b_pose(&self) -> Pose {
         let [dir_i, dir_j] = &self.directions;
-        let (q_a, q_b, separation) = icotable::orient(self.r, self.omega, dir_i, dir_j);
+        let (q_a, q_b, separation) = self.twist.orient(self.r, self.omega, dir_i, dir_j);
         debug_assert_eq!(q_a, UnitQuaternion::identity());
         Pose {
             position: separation,
@@ -223,6 +233,34 @@ pub(crate) mod tests {
         let mut archive = archive();
         archive.table = planted_table(&archive);
         archive
+    }
+
+    // Invariant D3: placing a stored entry's pose and reading it back with the
+    // table's twist returns that entry, in either convention.
+    #[test]
+    fn b_pose_round_trips_through_table_twist() {
+        use icotable::lookup::Lookup6D;
+        for pg in [
+            icotable::PointGroup::Exchange,
+            icotable::PointGroup::ExchangeHalfTurn,
+        ] {
+            let mut archive = planted_archive();
+            let mut meta = archive.table.metadata.clone().unwrap_or_default();
+            meta.point_group = pg;
+            archive.table.metadata = Some(meta);
+            let pose = &lowest(&archive, 2)[1];
+            let b = pose.b_pose();
+            let (r, omega, dir_a, dir_b) = archive.table.twist().inverse_orient(
+                &b.position,
+                &UnitQuaternion::identity(),
+                &b.orientation,
+            );
+            assert_relative_eq!(r, pose.r, epsilon = 1e-9);
+            assert_relative_eq!(omega, pose.omega, epsilon = 1e-9);
+            let [i, j] = pose.directions();
+            assert_relative_eq!(dir_a, i.normalize(), epsilon = 1e-9);
+            assert_relative_eq!(dir_b, j.normalize(), epsilon = 1e-9);
+        }
     }
 
     #[test]

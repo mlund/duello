@@ -27,6 +27,8 @@ pub mod nbody;
 pub mod poses;
 pub mod report;
 mod sample;
+#[cfg(test)]
+mod adversarial;
 pub mod solution;
 pub mod steric;
 pub mod structure;

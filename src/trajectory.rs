@@ -263,7 +263,7 @@ fn first_stored_orientation(
                 )
             });
         if let Some((vi, vj, oi)) = found {
-            let (_, q_b, separation) = icotable::orient(
+            let (_, q_b, separation) = icotable::lookup::Lookup6D::twist(table).orient(
                 r_value(table, ri),
                 oi as f64 * omega_step,
                 &level.direction(vi),
@@ -296,12 +296,7 @@ impl SliceContext<'_> {
         let n_v = level.len();
         let n_omega = self.table.n_omega;
         let r = r_value(self.table, ri);
-        // Both tables are shared by every vertex pair in the slice.
-        let q_omega: Vec<UnitQuaternion> = (0..n_omega)
-            .map(|oi| {
-                UnitQuaternion::from_axis_angle(&Vector3::z_axis(), oi as f64 * self.omega_step)
-            })
-            .collect();
+        let twist = icotable::lookup::Lookup6D::twist(self.table);
         let isotropic: Vec<bool> = (0..n_omega)
             .map(|oi| {
                 matches!(
@@ -314,24 +309,23 @@ impl SliceContext<'_> {
         for vi in 0..n_v {
             let dir_i = level.direction(vi);
             for vj in 0..n_v {
-                // q_b(ω) = q_b(0)·q₂(ω), since q₂(0) is the identity -- so the
-                // four square roots inside `orient` are paid once per pair.
-                let (_, q_b, separation) = icotable::orient(r, 0.0, &dir_i, &level.direction(vj));
+                let dir_j = level.direction(vj);
                 let row = &energies[(vi * n_v + vj) * n_omega..][..n_omega];
                 for (oi, &energy) in row.iter().enumerate() {
                     if !energy.is_finite() {
                         continue;
                     }
+                    let omega = oi as f64 * self.omega_step;
+                    let (_, q_b, separation) = twist.orient(r, omega, &dir_i, &dir_j);
                     let pose = Pose {
                         r,
-                        omega: oi as f64 * self.omega_step,
+                        omega,
                         vi,
                         vj,
                         n_div: level.n_div,
                         isotropic: isotropic[oi],
                     };
-                    let positions =
-                        oriented_positions(q_b * q_omega[oi], separation, self.ref_a, self.ref_b);
+                    let positions = oriented_positions(q_b, separation, self.ref_a, self.ref_b);
                     writer.write_pose(positions, &pose, energy)?;
                 }
             }
@@ -474,29 +468,44 @@ mod tests {
         }
     }
 
-    /// `write_slice` hoists `orient` out of the ω loop via q_b(ω) = q_b(0)·q₂(ω).
-    /// Were that identity to break, every frame would be rotated wrongly while
-    /// the energies stayed right -- silent, and invisible in the CSV.
+    // Invariant D3: each frame places B where its CSV row's table entry was
+    // computed, in the table's twist. Only B's off-centre bead shows rotation.
     #[test]
-    fn hoisted_omega_rotation_matches_orient() {
-        let dir_i = Vector3::new(0.3, -0.5, 0.81).normalize();
-        let dir_j = Vector3::new(-0.7, 0.2, 0.68).normalize();
-        let probe = Vector3::new(1.0, 2.0, 3.0);
-        let (_, q_b0, separation0) = icotable::orient(31.0, 0.0, &dir_i, &dir_j);
-
-        for oi in 1..8 {
-            let omega = oi as f64 * 0.3;
-            let (_, q_b, separation) = icotable::orient(31.0, omega, &dir_i, &dir_j);
-            let hoisted = q_b0 * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), omega);
-            let (direct, rebuilt) = (
-                q_b.transform_vector(&probe),
-                hoisted.transform_vector(&probe),
-            );
-            for k in 0..3 {
-                assert_relative_eq!(direct[k], rebuilt[k], epsilon = 1e-12);
-                // Separation depends on r and dir_i only, hence hoisted too.
-                assert_relative_eq!(separation[k], separation0[k], epsilon = 1e-12);
+    fn trajectory_frames_match_table_twist_orient() {
+        use icotable::lookup::Lookup6D;
+        let bead = Vector3::new(1.0, 2.0, 3.0);
+        for pg in [
+            icotable::PointGroup::Exchange,
+            icotable::PointGroup::ExchangeHalfTurn,
+        ] {
+            let (mut table, omega_step, _) = planted_table();
+            // Trajectories don't read the energies' symmetry, only the twist.
+            table.metadata = Some(icotable::TableMetadata {
+                point_group: pg,
+                ..Default::default()
+            });
+            let (a, b) = (atom(Vector3::zeros()), atom(bead));
+            let (mut xtc, mut csv) = (Vec::new(), Vec::new());
+            {
+                let mut writer = TrajectoryWriter::new(&mut xtc, &mut csv).unwrap();
+                write_table_poses(&mut writer, &table, omega_step, &a, &b).unwrap();
             }
+            let frames = molly::XTCReader::new(&xtc[..]).read_all_frames().unwrap();
+            let csv = String::from_utf8(csv).unwrap();
+            let level = table.mesh_level_at_r(1).unwrap();
+            for (frame, row) in frames.iter().zip(csv.lines().skip(1)) {
+                let f: Vec<&str> = row.split(',').collect();
+                let (r, omega): (f64, f64) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+                let (vi, vj): (usize, usize) = (f[4].parse().unwrap(), f[5].parse().unwrap());
+                let (dir_a, dir_b) = (level.direction(vi), level.direction(vj));
+                let (_, q_b, sep) = table.twist().orient(r, omega, &dir_a, &dir_b);
+                let want = q_b.transform_vector(&bead) + sep;
+                for k in 0..3 {
+                    let got = f64::from(frame.positions[3 + k]) / ANGSTROM_TO_NM;
+                    assert_relative_eq!(got, want[k], epsilon = 0.02);
+                }
+            }
+            assert_eq!(frames.len(), csv.lines().count() - 1);
         }
     }
 

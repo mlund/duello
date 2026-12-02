@@ -1075,21 +1075,21 @@ fn do_diffusion(cmd: &Commands) -> Result<()> {
         table.rmin, table.rmax, table.dr
     );
 
-    let homo_dimer = table
+    if table
         .metadata
         .as_ref()
-        .is_some_and(|m| m.point_group == icotable::PointGroup::Exchange);
-    if homo_dimer {
+        .is_some_and(|m| m.point_group.is_exchange())
+    {
         info!("Homo-dimer table detected");
     }
 
     if let Some(dir) = export_matrices {
-        duello::diffusion::export_generator_matrices(&table, beta, homo_dimer, dir)?;
+        duello::diffusion::export_generator_matrices(&table, beta, dir)?;
         info!("Matrix export complete. Use Python for eigenvalue analysis.");
         return Ok(());
     }
 
-    let results = duello::diffusion::diffusion_scan(&table, beta, homo_dimer);
+    let results = duello::diffusion::diffusion_scan(&table, beta);
 
     if results.is_empty() {
         bail!("No R-slices yielded diffusion results");

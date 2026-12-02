@@ -778,7 +778,7 @@ dependencies = [
  "get-size",
  "glam 0.30.10",
  "hydrocrab",
- "icotable 0.3.0 (git+https://github.com/mlund/icotable.git?rev=da2c03e)",
+ "icotable 0.4.0",
  "indicatif",
  "iter_num_tools",
  "itertools 0.14.0",
@@ -1043,7 +1043,7 @@ dependencies = [
  "dyn-clone",
  "exmex",
  "flate2",
- "icotable 0.3.0 (git+https://github.com/mlund/icotable.git)",
+ "icotable 0.3.0",
  "interatomic",
  "itertools 0.10.5",
  "log",
@@ -1595,7 +1595,7 @@ dependencies = [
 [[package]]
 name = "icotable"
 version = "0.3.0"
-source = "git+https://github.com/mlund/icotable.git?rev=da2c03e#da2c03e15bf6fbfefd9ae51376ee7d1ddb34ad63"
+source = "git+https://github.com/mlund/icotable.git#68468f24956562ce131dc91769b5e0d9eae34bf9"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1613,8 +1613,8 @@ dependencies = [
 
 [[package]]
 name = "icotable"
-version = "0.3.0"
-source = "git+https://github.com/mlund/icotable.git#68468f24956562ce131dc91769b5e0d9eae34bf9"
+version = "0.4.0"
+source = "git+https://github.com/mlund/icotable.git?rev=193acd2#193acd2abe781b740810d18d34a6435024803571"
 dependencies = [
  "anyhow",
  "bincode",

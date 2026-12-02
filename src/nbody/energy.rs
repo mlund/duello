@@ -4,7 +4,6 @@ use super::Pose;
 use crate::Table6DAdaptive;
 use anyhow::{anyhow, ensure, Result};
 use icotable::lookup::{Interpolated, Lookup6D};
-use icotable::PointGroup;
 
 /// Energies of one pair in kT, or a configuration the table forbids. The free
 /// energy decides acceptance; the mean energy is what ⟨U⟩ sums.
@@ -71,10 +70,13 @@ pub(crate) fn beta_of(table: &Table6DAdaptive<f32>) -> Result<f64> {
         .temperature
         .ok_or_else(|| anyhow!("table has no generation temperature"))?;
     ensure!(
-        meta.point_group == PointGroup::Exchange,
+        meta.point_group.is_exchange(),
         "table is not for identical bodies (point group {:?})",
         meta.point_group
     );
+    // A HalfTurn lookup trusts its slabs to be symmetric; loading checks
+    // that, but a table built in memory hasn't been loaded.
+    table.validate_metadata()?;
     Ok(1.0 / crate::thermal_energy(temperature))
 }
 
@@ -102,8 +104,9 @@ fn to_pair_value(u: Interpolated) -> PairValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nbody::test_tables::{physical_table, table, KT};
+    use crate::nbody::test_tables::{physical_table, physical_table_in, table, KT};
     use crate::{UnitQuaternion, Vector3};
+    use icotable::PointGroup;
 
     fn pose(x: f64, y: f64, z: f64) -> Pose {
         Pose {
@@ -122,9 +125,10 @@ mod tests {
         approx::assert_relative_eq!(finite(u).energy, 4.8407456, max_relative = 1e-6);
     }
 
-    /// Pins the frame convention: B placed with `icotable::orient` must read
-    /// back the energy stored for those mesh vertices. The symmetry tests
-    /// can't catch a mirrored separation, as a flip leaves them unchanged.
+    /// Pins the frame convention: B placed with the table's twist must read
+    /// back the energy stored for those mesh vertices, in either convention.
+    /// The symmetry tests can't catch a mirrored separation, as a flip leaves
+    /// them unchanged.
     #[test]
     fn body_placed_on_mesh_vertices_reads_their_energy() {
         // Odd in each direction, so a mirrored lookup gives a different value.
@@ -138,30 +142,48 @@ mod tests {
             let towards_a = b.orientation.inverse() * -d / r;
             r + g(&towards_b) + g(&towards_a)
         };
-        let t = physical_table(geometric);
-        let vertices = &t.levels.last().unwrap().vertices;
-        let (vi, vj) = (Vector3::from(vertices[3]), Vector3::from(vertices[17]));
-        let energy = PairEnergy::new(t.clone()).unwrap();
+        for pg in [PointGroup::Exchange, PointGroup::ExchangeHalfTurn] {
+            let t = physical_table_in(pg, geometric);
+            let vertices = &t.levels.last().unwrap().vertices;
+            let (vi, vj) = (Vector3::from(vertices[3]), Vector3::from(vertices[17]));
+            let energy = PairEnergy::new(t.clone()).unwrap();
 
-        // orient puts B along vi from A, with B's vertex vj pointing back at A.
-        let (q_a, q_b, separation) = icotable::orient(6.0, 0.0, &vi, &vj);
-        let a = Pose {
-            position: Vector3::zeros(),
-            orientation: q_a,
-        };
-        let b = Pose {
-            position: separation,
-            orientation: q_b,
-        };
-        let expected = (6.0 + g(&vi) + g(&vj)) / 2.4789570;
-        // The forward lookup is exact; the reverse one falls between dihedral
-        // bins and vertices, so allow table-resolution error. A mirrored
-        // separation is off by far more (g changes sign).
-        approx::assert_relative_eq!(
-            finite(energy.energy(&a, &b, BIG_BOX)).energy,
-            expected,
-            max_relative = 0.02
-        );
+            // B along vi from A, with B's vertex vj pointing back at A.
+            let (q_a, q_b, separation) = pg.twist().orient(6.0, 0.0, &vi, &vj);
+            let a = Pose {
+                position: Vector3::zeros(),
+                orientation: q_a,
+            };
+            let b = Pose {
+                position: separation,
+                orientation: q_b,
+            };
+            let expected = (6.0 + g(&vi) + g(&vj)) / 2.4789570;
+            // Legacy's forward lookup is exact; its reverse one falls between
+            // dihedral bins and vertices, so allow table-resolution error. A
+            // mirrored separation is off by far more (g changes sign).
+            approx::assert_relative_eq!(
+                finite(energy.energy(&a, &b, BIG_BOX)).energy,
+                expected,
+                max_relative = 0.02
+            );
+        }
+    }
+
+    // The scan writes homodimers as HalfTurn; the sampler must take them.
+    #[test]
+    fn beta_of_accepts_half_turn() {
+        let t = physical_table_in(PointGroup::ExchangeHalfTurn, |_, _| 1.0);
+        approx::assert_relative_eq!(beta_of(&t).unwrap(), 1.0 / KT, max_relative = 1e-6);
+        assert!(PairEnergy::new(t).is_ok());
+    }
+
+    // Invariant D2 on the read side: an asymmetric HalfTurn table is refused.
+    #[test]
+    fn asymmetric_half_turn_table_is_rejected() {
+        let mut t = table(|r, a, _| r + a.x);
+        t.metadata.as_mut().unwrap().point_group = PointGroup::ExchangeHalfTurn;
+        assert!(PairEnergy::new(t).is_err());
     }
 
     /// Exchange symmetric; steep in directions and in the dihedral, so coarse

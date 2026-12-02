@@ -917,13 +917,13 @@ pub(crate) mod tests {
 
     /// Whether a pair sits within f32 reach of a lookup discontinuity: the
     /// table's R bin edges (5, 5.5, 6.5, 7.5, 8 Å) or a dihedral bin edge in
-    /// either lookup order.
-    fn near_edge(a: &Pose, b: &Pose, l: f64) -> bool {
+    /// either lookup order of the table's twist.
+    fn near_edge(twist: icotable::Twist, a: &Pose, b: &Pose, l: f64) -> bool {
         let sep = kernel_minimum_image(b.position - a.position, l);
         let r = sep.norm();
         let step = std::f64::consts::TAU / 4.0;
         let near_omega = |sep: &Vector3, qa, qb| {
-            let (_, omega, _, _) = icotable::inverse_orient(sep, qa, qb);
+            let (_, omega, _, _) = twist.inverse_orient(sep, qa, qb);
             let x = (omega / step + 0.5).rem_euclid(1.0);
             x.min(1.0 - x) < 1e-3
         };
@@ -946,11 +946,13 @@ pub(crate) mod tests {
         l: f64,
     ) -> (f64, u32, bool, f64) {
         use crate::nbody::PairValue;
+        use icotable::lookup::Lookup6D;
+        let twist = energy.table().twist();
         let (mut du, mut flags, mut near, mut scale) = (0.0, 0, false, 0.0);
         let step = kernel_minimum_image(trial.position - poses[i].position, l);
         for (_, other) in poses.iter().enumerate().filter(|(j, _)| *j != i) {
             flags |= u32::from(crosses(other.position - poses[i].position, step, l));
-            near |= near_edge(&poses[i], other, l) || near_edge(trial, other, l);
+            near |= near_edge(twist, &poses[i], other, l) || near_edge(twist, trial, other, l);
             match (
                 energy.energy(&poses[i], other, l),
                 energy.energy(trial, other, l),

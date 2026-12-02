@@ -43,7 +43,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let tf = pose_transform(poses[pose_idx]);
+    let pose = poses[pose_idx];
+    let tf = RigidTransform(pose.q_b, pose.separation.xyz);
 
     // Transform each B bead once, then loop A inside: N_B rotations per pose.
     var total_energy: f32 = 0.0;

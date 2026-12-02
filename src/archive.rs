@@ -4,7 +4,7 @@
 //! it without the original PDB: the 6D table, the coarse-grained bodies, and
 //! the derived PMF and virial results.
 
-use crate::icoscan::{table_metadata, ScanParams, ScanResult};
+use crate::icoscan::{ScanParams, ScanResult};
 use crate::nbody::RunSpec;
 use crate::report::{compute_pmf, PmfPoint};
 use crate::structure::Structure;
@@ -180,21 +180,18 @@ pub struct FreeSaltEstimate {
 }
 
 impl ScanArchive {
-    /// Packages a finished scan, attaching the table metadata (tail fit and
-    /// temperature) that consumers need beyond `rmax`, unless already fitted.
+    /// Packages a finished scan; its table already carries the metadata (tail
+    /// fit, temperature, point group) that consumers need.
     pub fn from_scan(
         settings: ScanSettings,
         params: &ScanParams,
-        mut scan: ScanResult,
+        scan: ScanResult,
         bodies: [&Structure; 2],
         multipoles: [Option<Multipole>; 2],
         kinds: &[AtomKind],
         topology_yaml: String,
     ) -> Result<Self> {
         let pmf = compute_pmf(&scan.samples, bodies, params.homo_dimer)?;
-        if scan.table.metadata.is_none() {
-            scan.table.metadata = Some(table_metadata(params, &scan));
-        }
         let [a, b] = [0, 1].map(|i| CgBody {
             multipole: multipoles[i].clone(),
             ..CgBody::new(bodies[i], kinds)

@@ -12,10 +12,11 @@
 // See the license for the specific language governing permissions and
 // limitations under the license.
 
+#[cfg(any(feature = "cli", test))]
+use crate::structure::Structure;
 use crate::{
     backend::{EnergyBackend, PoseParams},
     report::PmfPoint,
-    structure::Structure,
     Sample, Vector3,
 };
 use icotable::{AdaptiveBuilder, Subdivision, Table6DAdaptive};
@@ -51,6 +52,24 @@ pub struct ScanParams {
     /// [`crate::energy::PairMatrix::reach`]. Finite: the table must reach it and
     /// needs no tail. ∞: a tail is fitted to extend it.
     pub reach: f64,
+}
+
+impl ScanParams {
+    /// Convention the scan's table is generated in. Homodimers use HalfTurn:
+    /// exchange then only swaps the directions, so slabs are symmetric, half
+    /// the poses suffice, and a lookup needs one table read instead of two.
+    pub fn twist(&self) -> icotable::Twist {
+        self.point_group().twist()
+    }
+
+    /// Point group the table is stored with; carries [`Self::twist`].
+    pub fn point_group(&self) -> icotable::PointGroup {
+        if self.homo_dimer {
+            icotable::PointGroup::ExchangeHalfTurn
+        } else {
+            icotable::PointGroup::Asymmetric
+        }
+    }
 }
 
 /// CLI-specific scan configuration extending ScanParams with file paths.
@@ -205,7 +224,6 @@ pub fn compute_scan<B: EnergyBackend + Sync>(
 ) -> anyhow::Result<ScanResult> {
     let mut builder = make_6d_builder(params)?;
     let n_r = builder.n_r();
-    let n_omega = builder.n_omega();
 
     let mut partition_samples: Vec<Sample> = Vec::with_capacity(n_r);
 
@@ -218,21 +236,24 @@ pub fn compute_scan<B: EnergyBackend + Sync>(
     let r_iter = 0..n_r;
 
     for ri in r_iter {
-        let r = builder.r_value(ri);
-        let level = builder.current_level();
-        let n_v = builder.current_n_vertices();
-        let verts = builder.vertex_directions(level);
-
+        let (grid, r) = (SlabGrid::new(params, &builder), builder.r_value(ri));
         let slab_data: Vec<Vec<f64>> = if backend.prefers_batch() {
-            compute_slab_batch(backend, &builder, n_omega, n_v, r, verts)
+            grid.slabs(&backend.compute_energies(&grid.poses(r)))
+                .collect()
         } else {
-            compute_slab_serial(backend, &builder, n_omega, n_v, r, verts)
+            let omegas = (0..grid.n_omega()).collect();
+            crate::par_map(omegas, |oi| grid.slab(r, oi, |p| backend.compute_energy(p)))
         };
 
         let sample = record_slice(&mut builder, params, ri, &slab_data, on_progress)?;
         partition_samples.push(sample);
     }
-    Ok(finish_scan(builder, partition_samples, backend.kind()))
+    Ok(finish_scan(
+        params,
+        builder,
+        partition_samples,
+        backend.kind(),
+    ))
 }
 
 /// Store one R-slice's slabs, let the builder coarsen the angular mesh, and
@@ -269,7 +290,11 @@ fn record_slice(
 }
 
 /// Build the table and pair each R with its angular average.
+/// The table carries its metadata from the start: its point group says which
+/// twist its entries were computed in, and every reader, a trajectory
+/// written without saving included, must place poses by it.
 fn finish_scan(
+    params: &ScanParams,
     builder: AdaptiveBuilder,
     partition_samples: Vec<Sample>,
     backend: crate::backend::ScanBackend,
@@ -282,12 +307,14 @@ fn finish_scan(
         .collect();
     let table = builder.build();
     log_resolution_summary(&table);
-    ScanResult {
+    let mut result = ScanResult {
         samples,
         distances,
         table,
         backend,
-    }
+    };
+    result.table.metadata = Some(table_metadata(params, &result));
+    result
 }
 
 /// Async version of compute_scan for WASM where GPU readback must be async.
@@ -299,53 +326,130 @@ pub async fn compute_scan_async(
 ) -> anyhow::Result<ScanResult> {
     let mut builder = make_6d_builder(params)?;
     let n_r = builder.n_r();
-    let n_omega = builder.n_omega();
 
     let mut partition_samples: Vec<Sample> = Vec::with_capacity(n_r);
 
     for ri in 0..n_r {
-        let r = builder.r_value(ri);
-        let level = builder.current_level();
-        let n_v = builder.current_n_vertices();
-        let verts = builder.vertex_directions(level);
-
-        let poses = build_slab_poses(&builder, n_omega, n_v, r, verts);
+        let grid = SlabGrid::new(params, &builder);
+        let poses = grid.poses(builder.r_value(ri));
         let energies = backend.compute_energies_async(&poses).await;
-        let slab_data = energies_to_slabs(&energies, n_v);
+        let slab_data: Vec<Vec<f64>> = grid.slabs(&energies).collect();
 
         let sample = record_slice(&mut builder, params, ri, &slab_data, on_progress)?;
         partition_samples.push(sample);
     }
-    Ok(finish_scan(builder, partition_samples, backend.kind()))
+    Ok(finish_scan(
+        params,
+        builder,
+        partition_samples,
+        backend.kind(),
+    ))
 }
 
-/// Build all poses for one R-bin across all omega and vertex pairs.
-fn build_slab_poses(
-    builder: &AdaptiveBuilder,
-    n_omega: usize,
-    n_v: usize,
-    r: f64,
-    verts: &[[f64; 3]],
-) -> Vec<PoseParams> {
-    let mut poses = Vec::with_capacity(n_omega * n_v * n_v);
-    for oi in 0..n_omega {
-        let omega = builder.omega_value(oi);
-        for vi in 0..n_v {
-            for vj in 0..n_v {
-                poses.push(PoseParams {
-                    r,
-                    omega,
-                    vertex_i: Vector3::from(verts[vi]),
-                    vertex_j: Vector3::from(verts[vj]),
-                });
-            }
+/// The (ω, vᵢ, vⱼ) points of one R-bin at the builder's current level: which
+/// are computed, their poses, and how energies become full slabs.
+///
+/// A homodimer table is HalfTurn, whose slabs are symmetric, E(ω, a, b) =
+/// E(ω, b, a): only the triangle vᵢ ≤ vⱼ is computed and the rest mirrored
+/// bit for bit, so the stored f32 slabs stay exactly symmetric.
+pub(crate) struct SlabGrid<'a> {
+    point_group: icotable::PointGroup,
+    omegas: Vec<f64>,
+    verts: &'a [[f64; 3]],
+}
+
+impl<'a> SlabGrid<'a> {
+    pub(crate) fn new(params: &ScanParams, builder: &'a AdaptiveBuilder) -> Self {
+        let point_group = params.point_group();
+        // Only HalfTurn slabs are symmetric; a legacy exchange triangle would be wrong.
+        debug_assert!(
+            !point_group.is_exchange() || point_group.twist() == icotable::Twist::HalfTurn
+        );
+        Self {
+            point_group,
+            omegas: (0..builder.n_omega())
+                .map(|oi| builder.omega_value(oi))
+                .collect(),
+            verts: builder.vertex_directions(builder.current_level()),
         }
     }
-    poses
+
+    pub(crate) fn n_omega(&self) -> usize {
+        self.omegas.len()
+    }
+
+    /// Vertex pairs computed per ω, in pose order: vᵢ ≤ vⱼ for a homodimer.
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let n_v = self.verts.len();
+        let triangle = self.point_group.is_exchange();
+        (0..n_v).flat_map(move |vi| (if triangle { vi } else { 0 }..n_v).map(move |vj| (vi, vj)))
+    }
+
+    fn pose(&self, r: f64, oi: usize, (vi, vj): (usize, usize)) -> PoseParams {
+        let dir = |v: usize| Vector3::from(self.verts[v]);
+        PoseParams::new(
+            self.point_group.twist(),
+            r,
+            self.omegas[oi],
+            &dir(vi),
+            &dir(vj),
+        )
+    }
+
+    /// Full n_v² slab from energies in [`Self::pairs`] order.
+    fn fill(&self, energies: impl Iterator<Item = f64>) -> Vec<f64> {
+        let n_v = self.verts.len();
+        let mut slab = vec![0.0; n_v * n_v];
+        for ((vi, vj), u) in self.pairs().zip(energies) {
+            slab[vi * n_v + vj] = u;
+        }
+        if self.point_group.is_exchange() {
+            mirror_upper(&mut slab, n_v);
+        }
+        slab
+    }
+
+    /// Poses to compute at `r` for a batch: ω outermost, then [`Self::pairs`].
+    pub(crate) fn poses(&self, r: f64) -> Vec<PoseParams> {
+        (0..self.n_omega())
+            .flat_map(|oi| self.pairs().map(move |vv| self.pose(r, oi, vv)))
+            .collect()
+    }
+
+    /// One slab per ω from the energies of [`Self::poses`].
+    ///
+    /// # Panics
+    /// If `energies` doesn't hold one value per pose.
+    pub(crate) fn slabs<'e>(&'e self, energies: &'e [f64]) -> impl Iterator<Item = Vec<f64>> + 'e {
+        let per_omega = self.pairs().count();
+        assert_eq!(
+            energies.len(),
+            per_omega * self.n_omega(),
+            "one energy per pose"
+        );
+        energies
+            .chunks_exact(per_omega)
+            .map(|chunk| self.fill(chunk.iter().copied()))
+    }
+
+    /// The slab at ω-bin `oi`, scoring poses one at a time without buffering them.
+    pub(crate) fn slab(&self, r: f64, oi: usize, energy: impl Fn(&PoseParams) -> f64) -> Vec<f64> {
+        self.fill(self.pairs().map(|vv| energy(&self.pose(r, oi, vv))))
+    }
+}
+
+/// Copies the upper triangle of an n_v × n_v slab onto the lower, bit for bit,
+/// so a HalfTurn slab is exactly symmetric however its energies were computed.
+pub(crate) fn mirror_upper(slab: &mut [f64], n_v: usize) {
+    for vi in 0..n_v {
+        for vj in 0..vi {
+            slab[vi * n_v + vj] = slab[vj * n_v + vi];
+        }
+    }
 }
 
 /// Coordinates of both molecules in ångström, A at the origin and B placed by
-/// `q_b`/`separation` as returned by [`icotable::orient`].
+/// `q_b`/`separation` from the table's [`icotable::Twist::orient`].
 ///
 /// Avoids cloning either structure, which matters at millions of poses.
 #[cfg(feature = "cli")]
@@ -382,58 +486,9 @@ fn accumulate_r_sample(
     r_sample
 }
 
-/// Split flat energies into per-omega slab chunks.
-fn energies_to_slabs(energies: &[f64], n_v: usize) -> Vec<Vec<f64>> {
-    energies
-        .chunks_exact(n_v * n_v)
-        .map(|c| c.to_vec())
-        .collect()
-}
-
-/// GPU: batch all (omega, vi, vj) for this R into one dispatch.
-fn compute_slab_batch<B: EnergyBackend>(
-    backend: &B,
-    builder: &AdaptiveBuilder,
-    n_omega: usize,
-    n_v: usize,
-    r: f64,
-    verts: &[[f64; 3]],
-) -> Vec<Vec<f64>> {
-    let poses = build_slab_poses(builder, n_omega, n_v, r, verts);
-    energies_to_slabs(&backend.compute_energies(&poses), n_v)
-}
-
-/// CPU: parallelize over omega slabs (serial fallback without rayon).
-fn compute_slab_serial<B: EnergyBackend + Sync>(
-    backend: &B,
-    builder: &AdaptiveBuilder,
-    n_omega: usize,
-    n_v: usize,
-    r: f64,
-    verts: &[[f64; 3]],
-) -> Vec<Vec<f64>> {
-    let compute_one = |oi: usize| -> Vec<f64> {
-        let omega = builder.omega_value(oi);
-        let mut data = vec![0.0; n_v * n_v];
-        for vi in 0..n_v {
-            for vj in 0..n_v {
-                data[vi * n_v + vj] = backend.compute_energy(&PoseParams {
-                    r,
-                    omega,
-                    vertex_i: Vector3::from(verts[vi]),
-                    vertex_j: Vector3::from(verts[vj]),
-                });
-            }
-        }
-        data
-    };
-
-    crate::par_map((0..n_omega).collect(), compute_one)
-}
-
 /// Tail fit and generation conditions, so table users can extend energies
 /// beyond `rmax` and check the temperature the table was made at.
-pub(crate) fn table_metadata(params: &ScanParams, result: &ScanResult) -> TableMetadata {
+fn table_metadata(params: &ScanParams, result: &ScanResult) -> TableMetadata {
     let free_energies: Vec<f64> = result
         .samples
         .iter()
@@ -452,11 +507,7 @@ pub(crate) fn table_metadata(params: &ScanParams, result: &ScanResult) -> TableM
             electric_prefactor,
         )
     };
-    let point_group = if params.homo_dimer {
-        icotable::PointGroup::Exchange
-    } else {
-        icotable::PointGroup::Asymmetric
-    };
+    let point_group = params.point_group();
     TableMetadata {
         tail_terms,
         charges: Some(params.charges),
@@ -471,7 +522,7 @@ pub(crate) fn table_metadata(params: &ScanParams, result: &ScanResult) -> TableM
 #[cfg(feature = "cli")]
 pub fn do_icoscan<B: EnergyBackend + Sync>(config: &ScanConfig, backend: &B) -> anyhow::Result<()> {
     let start_time = std::time::Instant::now();
-    let mut result = compute_scan(&config.params, backend, None)?;
+    let result = compute_scan(&config.params, backend, None)?;
 
     let elapsed = start_time.elapsed();
     info!(
@@ -479,10 +530,6 @@ pub fn do_icoscan<B: EnergyBackend + Sync>(config: &ScanConfig, backend: &B) -> 
         elapsed.as_secs_f64()
     );
 
-    // Fitted once, and only if saved: both the table file and the archive carry it.
-    if config.save_table.is_some() || config.save_scan.is_some() {
-        result.table.metadata = Some(table_metadata(&config.params, &result));
-    }
     if let Some(path) = &config.save_table {
         log::info!("Saving adaptive 6D table to {}", path.display());
         result.table.save(path)?;
@@ -559,23 +606,6 @@ fn write_trajectory<B: EnergyBackend>(
     let mut writer = crate::trajectory::FileTrajectoryWriter::create(&paths)?;
     let written = write_table_poses(&mut writer, table, omega_step, ref_a, ref_b);
     written.and(writer.finish())
-}
-
-/// Orient two reference structures to a given 6D point.
-///
-/// Structure A is kept at origin; structure B is rotated and translated.
-pub(crate) fn orient_structures(
-    r: f64,
-    omega: f64,
-    vertex_i: &Vector3,
-    vertex_j: &Vector3,
-    ref_a: &Structure,
-    ref_b: &Structure,
-) -> (Structure, Structure) {
-    let (_, q_b, separation) = icotable::orient(r, omega, vertex_i, vertex_j);
-    let mut mol_b = ref_b.clone();
-    mol_b.transform(|pos| q_b.transform_vector(&pos) + separation);
-    (ref_a.clone(), mol_b)
 }
 
 /// Build tail correction from the angularly averaged free energy at outer radial bins.
@@ -815,33 +845,265 @@ mod tests {
         }
     }
 
-    /// Orientation-dependent and finite, so every bin has a PMF point.
-    struct StubBackend(Structure);
+    /// Orientation- and ω-dependent, finite, and exchange-symmetric like a real
+    /// homodimer; counts the poses it scores.
+    struct StubBackend {
+        body: Structure,
+        batch: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
 
     impl StubBackend {
         fn new() -> Self {
-            Self(Structure {
-                pos: vec![Vector3::zeros()],
-                masses: vec![1.0],
-                charges: vec![0.0],
-                radii: vec![1.0],
-                atom_ids: vec![0],
-            })
+            Self {
+                body: Structure {
+                    pos: vec![Vector3::zeros()],
+                    masses: vec![1.0],
+                    charges: vec![0.0],
+                    radii: vec![1.0],
+                    atom_ids: vec![0],
+                },
+                batch: false,
+                calls: Default::default(),
+            }
         }
+
+        fn batched() -> Self {
+            Self {
+                batch: true,
+                ..Self::new()
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// Exchange-symmetric: depends on each body's own direction to its partner
+    /// (symmetrically) and on the angle of the relative rotation, which
+    /// exchange inverts.
+    fn stub_energy(r: f64, q_b: &crate::UnitQuaternion, sep: &Vector3) -> f64 {
+        let g = |v: Vector3| v.x + 2.0 * v.y + 3.0 * v.z;
+        let d_a = sep / r;
+        let d_b = q_b.inverse_transform_vector(&-sep) / r;
+        -500.0 / r * (1.0 + 0.3 * (g(d_a) + g(d_b)) + 0.2 * q_b.angle().cos())
     }
 
     impl EnergyBackend for StubBackend {
         fn compute_energy(&self, pose: &PoseParams) -> f64 {
-            -500.0 / pose.r * (1.0 + 0.3 * pose.vertex_i.x * pose.vertex_j.y)
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stub_energy(pose.r(), pose.q_b(), pose.separation())
+        }
+        fn prefers_batch(&self) -> bool {
+            self.batch
         }
         fn ref_a(&self) -> &Structure {
-            &self.0
+            &self.body
         }
         fn ref_b(&self) -> &Structure {
-            &self.0
+            &self.body
         }
         fn kind(&self) -> crate::backend::ScanBackend {
             crate::backend::ScanBackend::Reference
+        }
+    }
+
+    fn homo(max_n_div: usize) -> ScanParams {
+        ScanParams {
+            homo_dimer: true,
+            ..params(max_n_div)
+        }
+    }
+
+    // Invariant D2: the homodimer triangle is mirrored bit for bit.
+    #[test]
+    fn slab_grid_triangle_mirrors_bitwise() {
+        let params = homo(1);
+        let builder = make_6d_builder(&params).unwrap();
+        let grid = SlabGrid::new(&params, &builder);
+        let n_v = builder.current_n_vertices();
+        let energies: Vec<f64> = (0..grid.poses(25.0).len())
+            .map(|i| (i as f64).sqrt())
+            .collect();
+        let slabs: Vec<_> = grid.slabs(&energies).collect();
+        assert_eq!(slabs.len(), builder.n_omega());
+        let mut seen = std::collections::HashSet::new();
+        for slab in &slabs {
+            for vi in 0..n_v {
+                for vj in 0..n_v {
+                    assert_eq!(slab[vi * n_v + vj].to_bits(), slab[vj * n_v + vi].to_bits());
+                    seen.insert(slab[vi * n_v + vj].to_bits());
+                }
+            }
+        }
+        // Every computed energy lands somewhere.
+        assert_eq!(seen.len(), energies.len());
+    }
+
+    // Invariant D1: a heterodimer computes every point, in Legacy, in order.
+    #[test]
+    fn slab_grid_hetero_is_full_and_legacy() {
+        let params = params(1);
+        let builder = make_6d_builder(&params).unwrap();
+        let grid = SlabGrid::new(&params, &builder);
+        let (n_v, r) = (builder.current_n_vertices(), 25.0);
+        let verts = builder.vertex_directions(builder.current_level());
+        let poses = grid.poses(r);
+        let energies: Vec<f64> = (0..poses.len()).map(|i| i as f64).collect();
+        for (oi, slab) in grid.slabs(&energies).enumerate() {
+            let omega = builder.omega_value(oi);
+            for vi in 0..n_v {
+                for vj in 0..n_v {
+                    let i = (oi * n_v + vi) * n_v + vj;
+                    assert_eq!(slab[vi * n_v + vj], i as f64);
+                    let (a, b) = (Vector3::from(verts[vi]), Vector3::from(verts[vj]));
+                    let want = PoseParams::new(icotable::Twist::Legacy, r, omega, &a, &b);
+                    assert_eq!(poses[i].separation(), want.separation());
+                    assert_eq!(poses[i].q_b(), want.q_b());
+                }
+            }
+        }
+    }
+
+    // The CPU path scores one ω slab at a time, the batch path all at once;
+    // both must store the same bits.
+    #[test]
+    fn slab_grid_serial_and_batch_slabs_agree() {
+        for params in [homo(1), params(1)] {
+            let builder = make_6d_builder(&params).unwrap();
+            let grid = SlabGrid::new(&params, &builder);
+            let energy = |p: &PoseParams| stub_energy(p.r(), p.q_b(), p.separation());
+            let energies: Vec<f64> = grid.poses(25.0).iter().map(energy).collect();
+            for (oi, batch) in grid.slabs(&energies).enumerate() {
+                assert_eq!(batch, grid.slab(25.0, oi, energy));
+            }
+        }
+    }
+
+    #[test]
+    fn slab_grid_pose_count() {
+        for max_n_div in 0..=2 {
+            let builder = make_6d_builder(&params(max_n_div)).unwrap();
+            let (n_v, n_omega) = (builder.current_n_vertices(), builder.n_omega());
+            let full = SlabGrid::new(&params(max_n_div), &builder)
+                .poses(25.0)
+                .len();
+            let half = SlabGrid::new(&homo(max_n_div), &builder).poses(25.0).len();
+            assert_eq!(full, n_omega * n_v * n_v);
+            assert_eq!(half, n_omega * n_v * (n_v + 1) / 2);
+        }
+    }
+
+    #[test]
+    fn homodimer_scan_is_exchange_half_turn() {
+        let params = homo(1);
+        let result = compute_scan(&params, &StubBackend::new(), None).unwrap();
+        let meta = table_metadata(&params, &result);
+        assert_eq!(meta.point_group, icotable::PointGroup::ExchangeHalfTurn);
+        assert_eq!(params.twist(), icotable::Twist::HalfTurn);
+        // Saving checks slab symmetry (icotable invariant I6).
+        let mut table = result.table;
+        table.metadata = Some(meta);
+        table
+            .to_bytes()
+            .expect("symmetric HalfTurn slabs serialize");
+    }
+
+    /// Poses the builder visits: n_omega × the vertex pairs of each R's level.
+    fn expected_calls(params: &ScanParams, table: &Table6DAdaptive<f32>, triangle: bool) -> usize {
+        let builder = make_6d_builder(params).unwrap();
+        (0..table.n_r)
+            .map(|ri| {
+                let n_v = table
+                    .mesh_level_at_r(ri)
+                    .map_or(builder.current_n_vertices(), |l| l.n_vertices);
+                let pairs = if triangle {
+                    n_v * (n_v + 1) / 2
+                } else {
+                    n_v * n_v
+                };
+                table.n_omega * pairs
+            })
+            .sum()
+    }
+
+    // Invariant D2: a homodimer scan computes one triangle per slab, on both paths.
+    #[test]
+    fn homodimer_scan_computes_one_triangle() {
+        let params = homo(1);
+        for backend in [StubBackend::new(), StubBackend::batched()] {
+            let result = compute_scan(&params, &backend, None).unwrap();
+            let want = expected_calls(&params, &result.table, true);
+            assert_eq!(backend.calls(), want, "batch: {}", backend.batch);
+        }
+    }
+
+    // Invariant D3: every stored entry, mirrored ones included, is the energy
+    // at that entry's HalfTurn pose.
+    #[test]
+    fn homodimer_entries_match_mock_at_half_turn_orient() {
+        let params = homo(1);
+        let table = compute_scan(&params, &StubBackend::new(), None)
+            .unwrap()
+            .table;
+        let step = omega_step(params.subdivision, params.max_n_div);
+        let mut checked = 0;
+        for ri in 0..table.n_r {
+            let Some((energies, level)) = table.energies_at_r(ri) else {
+                continue;
+            };
+            let r = params.rmin + ri as f64 * params.dr;
+            let n_v = level.n_vertices;
+            for vi in 0..n_v {
+                for vj in 0..n_v {
+                    for oi in 0..table.n_omega {
+                        let (a, b) = (
+                            Vector3::from(level.vertices[vi]),
+                            Vector3::from(level.vertices[vj]),
+                        );
+                        let (_, q_b, sep) =
+                            icotable::Twist::HalfTurn.orient(r, oi as f64 * step, &a, &b);
+                        let want = stub_energy(r, &q_b, &sep);
+                        let got = energies[(vi * n_v + vj) * table.n_omega + oi];
+                        assert_relative_eq!(got, want, max_relative = 1e-6);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    // Invariant D3: the scan's own table says its twist, so a trajectory
+    // written without saving anything places poses as they were computed.
+    #[test]
+    fn scan_table_carries_its_twist() {
+        use icotable::lookup::Lookup6D;
+        for (params, twist) in [
+            (homo(0), icotable::Twist::HalfTurn),
+            (params(0), icotable::Twist::Legacy),
+        ] {
+            let table = compute_scan(&params, &StubBackend::new(), None)
+                .unwrap()
+                .table;
+            assert_eq!(table.twist(), twist);
+        }
+    }
+
+    #[test]
+    fn heterodimer_scan_stays_legacy() {
+        let params = params(1);
+        for backend in [StubBackend::new(), StubBackend::batched()] {
+            let result = compute_scan(&params, &backend, None).unwrap();
+            assert_eq!(
+                backend.calls(),
+                expected_calls(&params, &result.table, false)
+            );
+            let meta = table_metadata(&params, &result);
+            assert_eq!(meta.point_group, icotable::PointGroup::Asymmetric);
+            assert_eq!(meta.point_group.twist(), icotable::Twist::Legacy);
         }
     }
 

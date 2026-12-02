@@ -562,13 +562,14 @@ mod tests {
     }
 
     /// A pose and the same complex seen from B: B's frame becomes the lab.
-    fn pose_and_swap() -> [TablePose; 2] {
+    fn pose_and_swap(twist: icotable::Twist) -> [TablePose; 2] {
         let dir = |x, y, z| Vector3::new(x, y, z).normalize();
-        let pose = TablePose::off_grid(8.0, 0.7, [dir(1.0, 0.3, 0.2), dir(-0.2, 1.0, 0.5)]);
+        let directions = [dir(1.0, 0.3, 0.2), dir(-0.2, 1.0, 0.5)];
+        let pose = TablePose::off_grid(twist, 8.0, 0.7, directions);
         let a = seen_from(&pose.b_pose());
         let (r, omega, dir_a, dir_b) =
-            icotable::inverse_orient(&a.position, &UnitQuaternion::identity(), &a.orientation);
-        [pose, TablePose::off_grid(r, omega, [dir_a, dir_b])]
+            twist.inverse_orient(&a.position, &UnitQuaternion::identity(), &a.orientation);
+        [pose, TablePose::off_grid(twist, r, omega, [dir_a, dir_b])]
     }
 
     #[test]
@@ -577,21 +578,23 @@ mod tests {
         body.positions = vec![[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -3.0]];
         body.masses = vec![1.0; 3];
         let bodies = [body.clone(), body];
-        let [pose, swap] = pose_and_swap();
-        let cluster = |homodimer| {
-            let mut founders = Founders::new(&bodies, homodimer, 0.1);
-            founders.found_if_new(pose.clone());
-            founders.found_if_new(swap.clone());
-            let mut families = founders.freeze();
-            families.join(&pose.b_pose(), -2.0);
-            families.join(&swap.b_pose(), -1.0);
-            families.into_modes()
-        };
+        for twist in [icotable::Twist::Legacy, icotable::Twist::HalfTurn] {
+            let [pose, swap] = pose_and_swap(twist);
+            let cluster = |homodimer| {
+                let mut founders = Founders::new(&bodies, homodimer, 0.1);
+                founders.found_if_new(pose.clone());
+                founders.found_if_new(swap.clone());
+                let mut families = founders.freeze();
+                families.join(&pose.b_pose(), -2.0);
+                families.join(&swap.b_pose(), -1.0);
+                families.into_modes()
+            };
 
-        let homo = cluster(true);
-        assert_eq!(homo.len(), 1);
-        assert_eq!(homo[0].n_poses, 2);
-        assert_eq!(cluster(false).len(), 2);
+            let homo = cluster(true);
+            assert_eq!(homo.len(), 1, "{twist:?}");
+            assert_eq!(homo[0].n_poses, 2);
+            assert_eq!(cluster(false).len(), 2);
+        }
     }
 
     fn kt(archive: &ScanArchive) -> f64 {

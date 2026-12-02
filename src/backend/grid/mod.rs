@@ -410,6 +410,7 @@ mod tests {
     };
     use crate::backend::GpuBackend;
     use crate::Vector3;
+    use icotable::Twist;
 
     const SPEC: GridSpec = GridSpec {
         spacing: 0.5,
@@ -559,10 +560,8 @@ mod tests {
         let grid = GridBackend::new(bead(ta), bead(tb), &sys.splines, &sys.coulomb, SPEC).unwrap();
         for r in [25.0, 60.0, 500.0] {
             for side in [1.0, -1.0] {
-                let pose = PoseParams {
-                    vertex_i: side * Vector3::x(),
-                    ..along_x(r)
-                };
+                let dir_a = side * Vector3::x();
+                let pose = PoseParams::new(Twist::Legacy, r, 0.0, &dir_a, &Vector3::z());
                 assert_eq!(grid.compute_energy(&pose), 0.0, "r={r}, side {side}");
             }
         }
@@ -757,11 +756,10 @@ mod tests {
         let mut rng = rand_pcg::Pcg64::seed_from_u64(3);
         let (lo3, hi3) = (lo.powi(3), hi.powi(3));
         (0..n)
-            .map(|_| PoseParams {
-                r: rng.gen_range(lo3..hi3).cbrt(),
-                omega: 0.0,
-                vertex_i: random_direction(&mut rng),
-                vertex_j: Vector3::z(),
+            .map(|_| {
+                let r = rng.gen_range(lo3..hi3).cbrt();
+                let dir_a = random_direction(&mut rng);
+                PoseParams::new(Twist::Legacy, r, 0.0, &dir_a, &Vector3::z())
             })
             .collect()
     }
@@ -787,15 +785,14 @@ mod tests {
         let poses = [pose_list(), contact_poses(200, 28.0)].concat();
         let got = grid.unwrap().compute_energies(&poses);
         let want = pairs.compute_energies(&poses);
-        for ((pose, g), w) in poses.iter().zip(got).zip(want) {
+        for (i, ((pose, g), w)) in poses.iter().zip(got).zip(want).enumerate() {
             let err = (g - w).abs() / kt();
             // Overlaps sum large f32 terms, so their error scales with |βU|.
             let tol = 1e-2 + 1e-4 * (w / kt()).abs();
             assert!(
                 err < tol,
-                "R={} ω={}: βΔU {err:.2e}, βU {:.1}",
-                pose.r,
-                pose.omega,
+                "pose {i}, R={}: βΔU {err:.2e}, βU {:.1}",
+                pose.r(),
                 w / kt()
             );
         }
@@ -816,7 +813,7 @@ mod tests {
         let poses = pose_list();
         let beta = 1.0 / kt();
         let mut n_weighted = 0;
-        for (pose, u_grid) in poses.iter().zip(grid.compute_energies(&poses)) {
+        for (i, (pose, u_grid)) in poses.iter().zip(grid.compute_energies(&poses)).enumerate() {
             let (bu_grid, bu_exact) = (beta * u_grid, beta * exact.compute_energy(pose));
             let ok = if bu_exact < 10.0 {
                 n_weighted += 1;
@@ -826,8 +823,8 @@ mod tests {
             };
             assert!(
                 ok,
-                "R={} ω={}: βU grid {bu_grid:.3}, exact {bu_exact:.3}",
-                pose.r, pose.omega
+                "pose {i}, R={}: βU grid {bu_grid:.3}, exact {bu_exact:.3}",
+                pose.r()
             );
         }
         assert!(n_weighted >= 14, "only {n_weighted} weighted poses");
