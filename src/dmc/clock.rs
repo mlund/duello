@@ -3,10 +3,6 @@
 //! One clock: each body gets one attempt per sweep, with σ² = 2·D·δt per axis
 //! for translation and for the rotation vector, so a sweep is δt of physical
 //! time. Fixed for a whole run; there is no tuner.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the dmc facade from Stage 5")
-)]
 
 use super::hydro::Diffusion;
 use super::{positive, DynamicsError};

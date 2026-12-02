@@ -12,6 +12,7 @@ mod onebody;
 mod zipio;
 
 use crate::archive::{ScanArchive, Session};
+use crate::dmc::DynamicRecord;
 use crate::molecule::{Curve, Molecule};
 use crate::nbody::RunRecord;
 use anyhow::Result;
@@ -27,16 +28,21 @@ pub struct Bundle {
     /// The run's, if it recorded one; apart from `run` so a save can borrow
     /// it from the running engine instead of copying hundreds of MB.
     pub trajectory: Option<Vec<u8>>,
+    /// A dynamic run from the many-body run's frames, and its trajectory.
+    pub dynamics: Option<DynamicRecord>,
+    pub dynamic_trajectory: Option<Vec<u8>>,
 }
 
 /// A session to save, borrowed from wherever its parts live. A trajectory
-/// is saved only with its run.
+/// is saved only with its run, a dynamic trajectory only with its record.
 #[derive(Clone, Copy)]
 pub struct BundleRef<'a> {
     pub session: &'a Session,
     pub scan: Option<&'a ScanArchive>,
     pub run: Option<&'a RunRecord>,
     pub trajectory: Option<&'a [u8]>,
+    pub dynamics: Option<&'a DynamicRecord>,
+    pub dynamic_trajectory: Option<&'a [u8]>,
 }
 
 /// Results written for readers but never read back, because they can be
@@ -66,6 +72,8 @@ impl Bundle {
             scan: self.scan.as_ref(),
             run: self.run.as_ref(),
             trajectory: self.trajectory.as_deref(),
+            dynamics: self.dynamics.as_ref(),
+            dynamic_trajectory: self.dynamic_trajectory.as_deref(),
         }
     }
 
@@ -85,6 +93,12 @@ impl Bundle {
             trajectory: has(Part::Trajectory)
                 .then(|| zip.bytes(canonical::TRAJECTORY))
                 .transpose()?,
+            dynamics: has(Part::Dynamics)
+                .then(|| zip.json(canonical::DYNAMICS))
+                .transpose()?,
+            dynamic_trajectory: has(Part::DynamicTrajectory)
+                .then(|| zip.bytes(canonical::DYNAMIC_TRAJECTORY))
+                .transpose()?,
         })
     }
 }
@@ -100,6 +114,13 @@ impl BundleRef<'_> {
             entries.extend(canonical::run_entries(run, self.trajectory)?);
             entries.extend(extracts::manybody(run));
         }
+        if let Some(record) = self.dynamics {
+            entries.extend(canonical::dynamics_entries(
+                record,
+                self.dynamic_trajectory,
+            )?);
+            entries.push(extracts::dynamics(record));
+        }
         entries.extend(onebody::entries(&extracts.molecules));
         let now = manifest::now();
         let manifest = Manifest::new(self.parts(), &now);
@@ -111,10 +132,13 @@ impl BundleRef<'_> {
     /// The session itself is always present, so it isn't listed.
     fn parts(&self) -> Vec<Part> {
         let trajectory = self.run.is_some() && self.trajectory.is_some();
+        let dynamic_trajectory = self.dynamics.is_some() && self.dynamic_trajectory.is_some();
         [
             (Part::Twobody, self.scan.is_some()),
             (Part::Manybody, self.run.is_some()),
             (Part::Trajectory, trajectory),
+            (Part::Dynamics, self.dynamics.is_some()),
+            (Part::DynamicTrajectory, dynamic_trajectory),
         ]
         .into_iter()
         .filter_map(|(part, present)| present.then_some(part))

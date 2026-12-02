@@ -76,6 +76,66 @@ fn nbody_runs_from_a_scan_and_expands_to_xtc() {
     let xyz = std::fs::read_to_string(dir.join("run.xyz")).unwrap();
     assert_eq!(xyz.lines().next(), Some(beads.to_string().as_str()));
 
-    run(duello(&dir).args(["nbody-expand", "run.1.traj", "-o", "all.xtc", "--all-copies"]));
+    run(duello(&dir).args([
+        "nbody-expand",
+        "run.1.traj",
+        "-o",
+        "all.xtc",
+        "--all-copies",
+    ]));
     assert_eq!(xtc_frames("all.xtc").len(), 20);
+}
+
+/// `--dynamic`: equilibrate, then Dynamic MC on the GPU from 2CDS's
+/// hydrodynamics; writes the diffusion table, the record and a format-2
+/// trajectory that `nbody-expand` reads.
+#[test]
+#[ignore = "needs a GPU adapter: run in release with --ignored"]
+fn nbody_dynamic_runs_on_the_gpu() {
+    if !duello::backend::GpuBackend::is_available() {
+        eprintln!("skipping: no GPU");
+        return;
+    }
+    let dir = workdir("nbody_dynamic_cli");
+    let protein = example("calvados3/2CDS.cif");
+    run(duello(&dir)
+        .args(["scan", "-1"])
+        .arg(&protein)
+        .arg("-2")
+        .arg(&protein)
+        .args([
+            "--rmin",
+            "20",
+            "--rmax",
+            "40",
+            "--dr",
+            "2",
+            "--max-ndiv",
+            "1",
+        ])
+        .args(["--molarity", "0.05", "--backend", "reference"])
+        .args(["--savescan", "scan.duello.zip"]));
+    run(duello(&dir)
+        .args(["nbody", "--scan", "scan.duello.zip", "--bodies", "20"])
+        .args(["--protein-molarity", "0.001", "-o", "dyn"])
+        .args(["--dynamic", "--structure"])
+        .arg(&protein)
+        .args(["--burn-in", "0.2", "--dynamic-production", "2"])
+        .args(["--dynamic-copies", "3"]));
+
+    let csv = std::fs::read_to_string(dir.join("dyn.diffusion.csv")).unwrap();
+    assert!(csv.contains("lag_ns,msd_A2,c1,c2,trace_q\n"), "{csv}");
+    let json = std::fs::read_to_string(dir.join("dyn.dynamics.json")).unwrap();
+    let record: duello::dmc::DynamicRecord = serde_json::from_str(&json).unwrap();
+    assert!(record.report.reference.model.contains("hydrocrab"));
+    assert!(record.report.acceptance.is_some_and(|a| a > 0.5));
+
+    let trajectory = std::fs::read(dir.join("dyn.dynamics.traj")).unwrap();
+    let reader = TrajectoryReader::new(&trajectory[..]).unwrap();
+    let stride = reader.header().sweeps_per_frame as f64;
+    let dynamics = reader.header().dynamics.clone().unwrap();
+    let frames = reader.count() as u64;
+    assert_eq!(frames, 3 * record.report.frames);
+    assert_eq!(stride * dynamics.time_step, record.report.frame_interval);
+    run(duello(&dir).args(["nbody-expand", "dyn.dynamics.traj", "-o", "dyn.xtc"]));
 }

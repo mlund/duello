@@ -532,6 +532,8 @@ fn save_archive<B: EnergyBackend>(
         scan: Some(&archive),
         run: None,
         trajectory: None,
+        dynamics: None,
+        dynamic_trajectory: None,
     };
     std::fs::write(&save.path, bundle.to_zip(&Default::default())?)?;
     Ok(archive)

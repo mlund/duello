@@ -36,7 +36,7 @@ pub(super) fn split(total: u64, per: u64) -> impl Iterator<Item = (u64, u32)> {
 }
 
 /// Frames whose readback may be in flight at once; each holds a staging copy.
-pub(super) const MAX_PENDING_READBACKS: usize = 2;
+pub(in crate::dmc) const MAX_PENDING_READBACKS: usize = 2;
 /// The kernel's uniform parameters.
 pub(super) const PARAMS_BYTES: u64 = std::mem::size_of::<super::kernel::Params>() as u64;
 /// Threads per copy's workgroup.

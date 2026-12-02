@@ -13,9 +13,9 @@ use super::{positive, within, DynamicsError};
 use bootstrap::Resamples;
 use moments::{pooled, Moments};
 use nalgebra::Matrix3;
-use rotation::Rotation;
+pub(super) use rotation::Rotation;
 use store::{lag_frames, Sample, Store};
-use translation::Translation;
+pub(super) use translation::Translation;
 
 /// Accumulates every copy's frames; [`Correlator::curves`] averages them.
 pub(super) struct Correlator {
@@ -40,6 +40,10 @@ pub(super) struct LagPoint {
     /// Quaternion covariance Q̃ of body-frame increments.
     pub q_cov: Matrix3<f64>,
     /// D_x ≤ D_y ≤ D_z at this lag (Eq. 11), rad²/ns.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "per-lag diagnostic; reports carry the fitted D's")
+    )]
     pub rotation_d: Option<[f64; 3]>,
 }
 

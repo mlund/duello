@@ -4,14 +4,18 @@ mod budget;
 mod kernel;
 
 use super::clock::Dynamics;
+use super::engine::{Engine, Pending};
+use super::run::GpuStatus;
 use super::DynamicsError;
 #[cfg(test)]
 use crate::backend::gpu_context::Limits;
 use crate::backend::gpu_context::{GpuContext, ScopeError};
 use crate::nbody::{Frame, PairEnergy, Pose};
 use crate::{UnitQuaternion, Vector3};
+pub(in crate::dmc) use budget::MAX_PENDING_READBACKS;
 use budget::{budget, dispatch_plan, Layout, TableSize, COUNTER_WORDS, IMAGE_BYTES, POSE_BYTES};
 use icotable::gpu::{GpuTable, Precision};
+use icotable::Table6DAdaptive;
 use kernel::{Entry, Mode, Params, AUDIT_SLOT};
 use std::sync::Arc;
 
@@ -50,6 +54,7 @@ pub(super) struct Propagator {
     copies: usize,
     box_length: f64,
     sweep: u64,
+    layout: Layout,
 }
 
 impl Propagator {
@@ -108,6 +113,7 @@ impl Propagator {
             copies: spec.copies,
             box_length: spec.box_length,
             sweep: 0,
+            layout,
         })
     }
 
@@ -130,6 +136,7 @@ impl Propagator {
     }
 
     /// Every copy's state after all queued sweeps.
+    #[cfg(test)]
     pub(super) async fn frames(&self) -> Result<Vec<DynamicFrame>, DynamicsError> {
         let state: Vec<&wgpu::Buffer> = self.state.iter().collect();
         let bytes = self
@@ -137,7 +144,7 @@ impl Propagator {
             .read_buffers(&state)
             .await
             .map_err(readback_failed)?;
-        Ok(self.decode(&bytes))
+        Ok(self.shape().decode(&bytes))
     }
 
     /// One copy whose moves come from `script`: per move (step, u) then
@@ -186,8 +193,75 @@ impl Propagator {
             .collect()
     }
 
+    fn shape(&self) -> Shape {
+        Shape {
+            n_bodies: self.params.n_bodies as usize,
+            copies: self.copies,
+            box_length: self.box_length,
+            sweep: self.sweep,
+        }
+    }
+
+    /// What `start` uploaded.
+    pub(super) fn status(&self) -> GpuStatus {
+        status(&self.layout)
+    }
+}
+
+/// [`Propagator::status`] before any GPU work, from the same budget.
+pub(super) fn estimate(
+    table: &Table6DAdaptive<f32>,
+    n_bodies: usize,
+    copies: usize,
+    limits: &wgpu::Limits,
+) -> Result<GpuStatus, DynamicsError> {
+    let size = table_size(&GpuTable::new(table).map_err(packing)?);
+    Ok(status(&budget(size, n_bodies, copies, limits, false)?))
+}
+
+fn status(l: &Layout) -> GpuStatus {
+    GpuStatus {
+        table_bytes: l.table_bytes,
+        precision: l.precision.into(),
+        table_bindings: l.energy_chunks,
+        total_bytes: l.total_bytes,
+        ..GpuStatus::default()
+    }
+}
+
+impl Engine for Propagator {
+    fn advance(&mut self, sweeps: u32) -> Pending<()> {
+        Propagator::advance(self, sweeps);
+        let done = self.gpu.work_done();
+        Box::pin(async move { done.await.map_err(|e| DynamicsError::Gpu(e.to_string())) })
+    }
+
+    fn read(&mut self) -> Pending<Vec<DynamicFrame>> {
+        let state: Vec<&wgpu::Buffer> = self.state.iter().collect();
+        let bytes = self.gpu.read_later(&state);
+        let shape = self.shape();
+        Box::pin(async move { Ok(shape.decode(&bytes.await.map_err(readback_failed)?)) })
+    }
+
+    fn poll(&self) -> Result<(), DynamicsError> {
+        self.gpu
+            .poll()
+            .map_err(|e| DynamicsError::Gpu(e.to_string()))
+    }
+}
+
+/// What decoding a readback needs, captured when it was requested.
+#[derive(Clone, Copy)]
+struct Shape {
+    n_bodies: usize,
+    copies: usize,
+    box_length: f64,
+    sweep: u64,
+}
+
+impl Shape {
     fn decode(&self, bytes: &[u8]) -> Vec<DynamicFrame> {
-        let n = self.params.n_bodies as usize;
+        let n = self.n_bodies;
         let state = n * self.copies;
         let (poses, rest) = bytes.split_at(POSE_BYTES * state);
         let (images, counters) = rest.split_at(IMAGE_BYTES * state);
@@ -402,13 +476,8 @@ fn gpu_table(
     n_bodies: usize,
     limits: &wgpu::Limits,
 ) -> Result<(Layout, GpuTable), DynamicsError> {
-    let packing = |e: anyhow::Error| DynamicsError::Gpu(e.to_string());
     let full = GpuTable::new(spec.energy.table()).map_err(packing)?;
-    let size = TableSize {
-        words: full.words().len() as u64,
-        energies_f32: full.energies().len() as u64,
-    };
-    let layout = budget(size, n_bodies, spec.copies, limits, spec.half)?;
+    let layout = budget(table_size(&full), n_bodies, spec.copies, limits, spec.half)?;
     let table = match layout.precision {
         Precision::F32 => full,
         Precision::F16 => {
@@ -416,6 +485,17 @@ fn gpu_table(
         }
     };
     Ok((layout, table))
+}
+
+fn packing(e: anyhow::Error) -> DynamicsError {
+    DynamicsError::Gpu(e.to_string())
+}
+
+fn table_size(table: &GpuTable) -> TableSize {
+    TableSize {
+        words: table.words().len() as u64,
+        energies_f32: table.energies().len() as u64,
+    }
 }
 
 /// Poses as two vec4 per body (position, quaternion i j k w), zero images
@@ -692,7 +772,7 @@ pub(crate) mod tests {
     }
 
     /// Bodies at random poses, no two closer than `gap`.
-    fn spaced_frame(n: usize, box_length: f64, gap: f64, seed: u64) -> Frame {
+    pub(crate) fn spaced_frame(n: usize, box_length: f64, gap: f64, seed: u64) -> Frame {
         let mut frame = random_frame(0, 0, box_length, seed);
         let mut candidates = random_frame(0, 50 * n, box_length, seed + 1)
             .poses

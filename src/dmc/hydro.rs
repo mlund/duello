@@ -4,6 +4,7 @@
     expect(dead_code, reason = "used by the dmc facade from Stage 5")
 )]
 
+use super::spec::HydroContext;
 use super::{positive, within, DynamicsError};
 use crate::allatom::{pdb_atom_name, AllAtom};
 use crate::archive::{CgBody, StructureFile};
@@ -18,6 +19,12 @@ const WATER_DENSITY: f64 = 997.0; // kg/m³
 const M2_PER_S_IN_A2_PER_NS: f64 = 1e11;
 /// 1/s → 1/ns.
 const PER_S_IN_PER_NS: f64 = 1e-9;
+
+/// Water is 0.3–1.8 mPa·s, glycerol 1.4 Pa·s; beyond, hydrocrab's
+/// matrices break down with errors that wouldn't name the input.
+pub(super) const MIN_VISCOSITY: f64 = 1e-5;
+pub(super) const MAX_VISCOSITY: f64 = 10.0;
+pub(super) const VISCOSITY: &str = "viscosity (Pa·s)";
 
 /// D_t (Å²/ns) and D_r (1/ns), both positive and finite.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +50,7 @@ impl Diffusion {
         )
     }
 
+    #[cfg(test)]
     /// Rigid-body hydrodynamics of `file` as scanned into `body` (same chains
     /// and coarse-graining), at `temperature` (K, 200–500) and solvent
     /// `viscosity` (Pa·s). Water's viscosity, from [`water_viscosity`], has
@@ -55,10 +63,21 @@ impl Diffusion {
         viscosity: f64,
         model: HydroModel,
     ) -> Result<Self, DynamicsError> {
+        Self::with_context(file, body, single_bead, temperature, viscosity, model).map(|(d, _)| d)
+    }
+
+    /// As [`Self::from_structure`], with hydrocrab's anisotropic relaxation
+    /// times for context.
+    pub(super) fn with_context(
+        file: &StructureFile,
+        body: &CgBody,
+        single_bead: bool,
+        temperature: f64,
+        viscosity: f64,
+        model: HydroModel,
+    ) -> Result<(Self, HydroContext), DynamicsError> {
         let temperature = within("temperature (K)", temperature, 200.0, 500.0)?;
-        // Water is 0.3–1.8 mPa·s, glycerol 1.4 Pa·s; beyond, hydrocrab's
-        // matrices break down with errors that wouldn't name the input.
-        let viscosity = within("viscosity (Pa·s)", viscosity, 1e-5, 10.0)?;
+        let viscosity = within(VISCOSITY, viscosity, MIN_VISCOSITY, MAX_VISCOSITY)?;
         let atoms = AllAtom::new(&file.contents, &file.chains, single_bead, body)
             .map_err(|e| DynamicsError::StructureMismatch(e.to_string()))?;
         let structure = hydrocrab::Structure {
@@ -80,7 +99,14 @@ impl Diffusion {
             &Default::default(),
         )
         .map_err(|e| DynamicsError::Hydro(e.to_string()))?;
-        Self::from_si(p.translational_diffusion, p.rotational_diffusion)
+        let context = HydroContext {
+            relaxation_times: p.relaxation_times.map(|t| t / PER_S_IN_PER_NS),
+            harmonic_mean_relaxation_time: p.harmonic_mean_relaxation_time / PER_S_IN_PER_NS,
+        };
+        Ok((
+            Self::from_si(p.translational_diffusion, p.rotational_diffusion)?,
+            context,
+        ))
     }
 
     /// D_t, Å²/ns.
@@ -132,6 +158,14 @@ impl HydroModel {
     /// beads 73 ms at 482 residues, and they differ by ≤ 1.5% in D_t and
     /// ≤ 4% in D_r for lysozyme, less for larger proteins.
     pub(super) const DEFAULT: Self = Self::ResidueBeads;
+
+    /// How a report names the model.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::ResidueShell => "hydrocrab residue shell (4.8 Å)",
+            Self::ResidueBeads => "hydrocrab residue beads (6.1 Å)",
+        }
+    }
 
     fn hydrocrab(self) -> hydrocrab::Model {
         use hydrocrab::{Model, Primary, SigmaRange};

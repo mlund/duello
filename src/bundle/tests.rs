@@ -49,6 +49,7 @@ fn full() -> Bundle {
         scan: Some(steric_archive()),
         run: Some(run),
         trajectory: Some(trajectory),
+        ..Default::default()
     }
 }
 
@@ -565,11 +566,11 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
     assert!(entry_json(&zip, "twobody/scan.json")["settings"]
         .get("cutoff")
         .is_none());
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 10);
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
 
     let v9 = with_entry_edited(&zip, "manifest.json", |_, bytes| {
         let text = String::from_utf8(bytes.clone()).unwrap();
-        *bytes = text.replace("\"version\":10", "\"version\":9").into_bytes();
+        *bytes = text.replace("\"version\":11", "\"version\":9").into_bytes();
     });
     let v9 = with_entry_edited(&v9, "twobody/scan.json", |_, bytes| {
         let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -578,4 +579,49 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
     });
     let restored = Bundle::from_zip(&v9).unwrap().scan.unwrap();
     assert_eq!(restored.settings, bundle.scan.unwrap().settings);
+}
+
+fn with_dynamics() -> Bundle {
+    Bundle {
+        dynamics: Some(crate::dmc::sample_record()),
+        dynamic_trajectory: Some(b"DUELLO-TRAJ\0 stand-in bytes".to_vec()),
+        ..full()
+    }
+}
+
+#[test]
+fn a_session_with_dynamics_round_trips() {
+    let original = with_dynamics();
+    let restored = round_trip(&original);
+    assert_eq!(restored.dynamics, original.dynamics);
+    assert_eq!(restored.dynamic_trajectory, original.dynamic_trajectory);
+    assert_eq!(restored.run, original.run);
+}
+
+/// Sessions saved before dynamics existed still open.
+#[test]
+fn a_version_10_session_opens_without_dynamics() {
+    let zip = full().to_zip(&Extracts::default()).unwrap();
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
+    let v10 = with_entry_edited(&zip, "manifest.json", |_, bytes| {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        *bytes = text
+            .replace("\"version\":11", "\"version\":10")
+            .into_bytes();
+    });
+    let restored = Bundle::from_zip(&v10).unwrap();
+    assert!(restored.dynamics.is_none() && restored.dynamic_trajectory.is_none());
+    assert!(restored.run.is_some());
+}
+
+/// One row per lag: time on the proposal clock, MSD, ⟨P₁⟩, ⟨P₂⟩, Tr Q̃.
+#[test]
+fn the_diffusion_extract_has_the_documented_columns() {
+    let zip = with_dynamics().to_zip(&Extracts::default()).unwrap();
+    let csv = entry_text(&zip, "manybody/diffusion.csv");
+    let rows: Vec<&str> = csv.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(rows[0], "lag_ns,msd_A2,c1,c2,trace_q");
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1].starts_with("0.1,6,"), "{}", rows[1]);
+    assert!(csv.contains("proposal clock"));
 }

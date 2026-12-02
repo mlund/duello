@@ -2,22 +2,24 @@
 //! symmetric moves whose sizes follow from infinite-dilution D_t and D_r.
 
 mod clock;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired in by the facade, Stage 5")
-)]
 mod correlator;
+mod engine;
 mod hydro;
+mod report;
+mod run;
+mod spec;
+
+#[cfg(test)]
+pub(crate) use report::sample_record;
+pub use report::{DynamicRecord, DynamicReport, Estimate, ExperimentalView, Rescaled};
+pub use run::{estimate_upload, DynamicProgress, DynamicRun, Gpu, GpuStatus, Phase, Precision};
+pub use spec::{reference, DynamicReference, DynamicSpec, HydroContext};
 #[cfg(test)]
 mod philox;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired in by the facade, Stage 5")
-)]
 mod propagator;
 
 /// What can stop a dynamic run, worded for experimentalists.
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
 pub enum DynamicsError {
     #[error("{what} must be positive and finite, got {value}")]
     NonPositive { what: &'static str, value: f64 },
@@ -30,6 +32,10 @@ pub enum DynamicsError {
     },
     #[error("the structure doesn't match the scanned molecule: {0}")]
     StructureMismatch(String),
+    #[error("D_t and D_r need the scanned structure: load its PDB or mmCIF file, or give the diffusion coefficients")]
+    NoStructure,
+    #[error("dynamics needs a GPU: use a browser with WebGPU, or a machine with a GPU driver")]
+    NoGpu,
     #[error("hydrodynamics failed: {0}")]
     Hydro(String),
     #[error(
@@ -102,5 +108,28 @@ fn remedy(what: &str) -> &'static str {
         "poses" | "images" | "counters" | "readback" => "use fewer copies or bodies",
         "table" | "storage bindings" => "rescan with fewer subdivisions",
         _ => "this GPU can't run dynamics",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicsError;
+
+    /// Each message says what to do, not just what went wrong.
+    #[test]
+    fn errors_name_their_remedy() {
+        let table = DynamicsError::Budget {
+            needed: 210 << 20,
+            allowed: 128 << 20,
+            what: "table".into(),
+        };
+        for (error, remedy) in [
+            (DynamicsError::NoGpu, "WebGPU"),
+            (DynamicsError::NoStructure, "load its PDB or mmCIF"),
+            (table, "rescan with fewer subdivisions"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains(remedy), "{message}");
+        }
     }
 }

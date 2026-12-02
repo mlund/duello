@@ -4,6 +4,7 @@ use super::zipio::{Entry, Packing, Reader};
 use crate::archive::{
     CgBody, FreeSaltEstimate, ScanArchive, ScanBackend, ScanSettings, Session, StructureFile,
 };
+use crate::dmc::DynamicRecord;
 use crate::nbody::{RunRecord, RunSpec};
 use crate::report::PmfPoint;
 use crate::{Table6DAdaptive, VirialCoeff};
@@ -16,6 +17,8 @@ pub const TABLE: &str = "twobody/table.bin.gz";
 pub const TOPOLOGY: &str = "twobody/topology.yaml";
 pub const RUN: &str = "manybody/run.json";
 pub const TRAJECTORY: &str = "manybody/trajectory.traj";
+pub const DYNAMICS: &str = "manybody/dynamics.json";
+pub const DYNAMIC_TRAJECTORY: &str = "manybody/dynamics.traj";
 
 /// `Session` with each structure's contents moved to its own entry.
 #[derive(Serialize, Deserialize)]
@@ -211,4 +214,27 @@ pub fn read_run(zip: &mut Reader) -> Result<RunRecord> {
     let run: RunRecord = zip.json(RUN)?;
     run.check_consistency()?;
     Ok(run)
+}
+
+pub fn dynamics_entries<'a>(
+    record: &DynamicRecord,
+    trajectory: Option<&'a [u8]>,
+) -> Result<Vec<Entry<'a>>> {
+    let mut entries = vec![Entry::json(
+        DYNAMICS,
+        record,
+        "Dynamic MC inputs and results: MSD, rotational correlations, diffusion coefficients",
+    )?];
+    if let Some(trajectory) = trajectory {
+        entries.push(
+            Entry::new(
+                DYNAMIC_TRAJECTORY,
+                trajectory,
+                "application/octet-stream",
+                "Dynamic MC trajectory (format 2, unwrapped positions); `duello nbody-expand` turns it into XTC",
+            )
+            .packed(Packing::DeflatedFast),
+        );
+    }
+    Ok(entries)
 }

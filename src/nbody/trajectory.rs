@@ -43,11 +43,45 @@ pub struct TrajectoryHeader {
     pub translation: Option<f64>,
     #[serde(default)]
     pub rotation: Option<f64>,
+    /// Present only in dynamic runs (format 2), whose positions are
+    /// unwrapped: continuous across the box, for displacements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamics: Option<DynamicHeader>,
+}
+
+/// How a dynamic run's sweeps map to time. All times are on the proposal
+/// clock: a sweep is one attempted move per body and lasts `time_step`. The
+/// stride and burn-in are the header's `sweeps_per_frame` and
+/// `equilibration_sweeps`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DynamicHeader {
+    /// δt, ns per sweep.
+    pub time_step: f64,
+    /// Å²/ns and 1/ns at infinite dilution.
+    pub d_t: f64,
+    pub d_r: f64,
+    /// Pa·s, if known.
+    pub viscosity: Option<f64>,
+    /// Where D_t and D_r came from.
+    pub model: String,
+    /// The table's precision on the GPU, "F32" or "F16".
+    pub precision: String,
 }
 
 const MAGIC: &[u8; 12] = b"DUELLO-TRAJ\0";
 /// Bumped on any layout change, so old readers fail rather than misread.
+/// Version 2 is a dynamic run: same records, unwrapped positions, and a
+/// `dynamics` header; equilibrium runs still write version 1.
 const FORMAT_VERSION: u32 = 1;
+const DYNAMIC_FORMAT_VERSION: u32 = 2;
+
+fn version(header: &TrajectoryHeader) -> u32 {
+    if header.dynamics.is_some() {
+        DYNAMIC_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
 /// A header is a few kB; a larger length means a damaged or foreign file.
 const MAX_HEADER_BYTES: u32 = 64 << 20;
 /// Far above any run; a larger count means a damaged or foreign header.
@@ -76,7 +110,7 @@ impl<W: Write> TrajectoryWriter<W> {
         );
         let json = serde_json::to_vec(header)?;
         sink.write_all(MAGIC)?;
-        sink.write_all(&FORMAT_VERSION.to_le_bytes())?;
+        sink.write_all(&version(header).to_le_bytes())?;
         sink.write_all(&u32::try_from(json.len())?.to_le_bytes())?;
         sink.write_all(&json)?;
         Ok(Self {
@@ -176,16 +210,20 @@ fn read_header(source: &mut impl Read) -> Result<TrajectoryHeader> {
     let mut magic = [0u8; 12];
     source.read_exact(&mut magic)?;
     ensure!(&magic == MAGIC, "not a duello trajectory");
-    let version = read_u32(source)?;
+    let found = read_u32(source)?;
     ensure!(
-        version == FORMAT_VERSION,
-        "trajectory format version {version} is not supported (expected {FORMAT_VERSION})"
+        (FORMAT_VERSION..=DYNAMIC_FORMAT_VERSION).contains(&found),
+        "trajectory format version {found} is not supported (expected {FORMAT_VERSION} or {DYNAMIC_FORMAT_VERSION})"
     );
     let length = read_u32(source)?;
     ensure!(length <= MAX_HEADER_BYTES, "trajectory header too large");
     let mut json = vec![0u8; length as usize];
     source.read_exact(&mut json)?;
     let header: TrajectoryHeader = serde_json::from_slice(&json)?;
+    ensure!(
+        version(&header) == found,
+        "trajectory version {found} doesn't match its header"
+    );
     ensure!(
         header.n_bodies <= MAX_BODIES,
         "implausible body count {}",
@@ -238,6 +276,7 @@ pub struct XtcSummary {
 pub fn to_xtc(trajectory: impl Read, xtc: impl Write, copy: Option<usize>) -> Result<XtcSummary> {
     let reader = TrajectoryReader::new(trajectory)?;
     let reference = reader.header().reference.clone();
+    let sweep_time = reader.header().dynamics.as_ref().map(|d| d.time_step);
     let mut writer = molly::XTCWriter::new(xtc);
     let mut topology_xyz = None;
     let mut frames = 0;
@@ -252,7 +291,7 @@ pub fn to_xtc(trajectory: impl Read, xtc: impl Write, copy: Option<usize>) -> Re
             .flat_map(|p| expand(&reference, p))
             .collect();
         topology_xyz.get_or_insert_with(|| xyz(&reference.kinds, &beads));
-        writer.write_frame(&xtc_frame(&frame, &beads))?;
+        writer.write_frame(&xtc_frame(&frame, &beads, sweep_time))?;
         frames += 1;
     }
     let topology_xyz = topology_xyz.ok_or_else(|| anyhow::anyhow!("no frames to expand"))?;
@@ -271,10 +310,13 @@ pub(crate) fn cubic_boxvec(side: f64) -> [f32; 9] {
     [side, 0.0, 0.0, 0.0, side, 0.0, 0.0, 0.0, side]
 }
 
-fn xtc_frame(frame: &Frame, beads: &[Vector3]) -> molly::Frame {
+/// Time is the sweep, or for dynamic runs (`sweep_time` in ns) the
+/// proposal-clock time in ps, as XTC readers expect.
+fn xtc_frame(frame: &Frame, beads: &[Vector3], sweep_time: Option<f64>) -> molly::Frame {
+    let time = sweep_time.map_or(frame.sweep as f64, |dt| frame.sweep as f64 * dt * 1000.0);
     molly::Frame {
         step: frame.sweep as u32,
-        time: frame.sweep as f32,
+        time: time as f32,
         boxvec: cubic_boxvec(frame.box_length),
         precision: XTC_PRECISION,
         positions: beads
@@ -316,6 +358,7 @@ mod tests {
             },
             translation: None,
             rotation: None,
+            dynamics: None,
             settings: ScanSettings {
                 ph: 7.0,
                 model: "calvados3".into(),
@@ -504,15 +547,94 @@ mod tests {
         approx::assert_relative_eq!(beads[0], Vector3::new(10.0, 1.0, 0.0), epsilon = 1e-12);
     }
 
-    /// The documented Python reader must agree with the Rust one.
+    fn dynamic_header() -> DynamicHeader {
+        DynamicHeader {
+            time_step: 0.03,
+            d_t: 10.98,
+            d_r: 0.02,
+            viscosity: Some(0.89e-3),
+            model: "given".into(),
+            precision: "F16".into(),
+        }
+    }
+
+    /// Unwrapped positions may lie far outside the box; they come back
+    /// exactly, with the dynamics header (I9).
     #[test]
-    fn python_reader_decodes_the_golden_bytes() {
+    fn dynamic_round_trip_is_exact() {
+        let header = TrajectoryHeader {
+            dynamics: Some(dynamic_header()),
+            equilibrated: false,
+            ..header(2)
+        };
+        let mut far = frame(1, 13);
+        far.poses[0].position.x = -3.5 * far.box_length;
+        let mut writer = TrajectoryWriter::new(&header, Vec::new()).unwrap();
+        writer.append(&far).unwrap();
+        let bytes = writer.into_inner();
+        assert_eq!(&bytes[12..16], &2u32.to_le_bytes());
+        let (restored_header, restored) = read_all(&bytes);
+        assert_eq!(restored_header, header);
+        assert_eq!(restored, [far]);
+    }
+
+    /// Equilibrium runs keep writing v1, with no trace of dynamics.
+    #[test]
+    fn equilibrium_runs_still_write_version_one() {
+        let bytes = write(&[frame(0, 700)]);
+        assert_eq!(&bytes[12..16], &1u32.to_le_bytes());
+        assert!(!String::from_utf8_lossy(&bytes).contains("dynamics"));
+    }
+
+    /// A v2 file built from the documented layout, as `golden_bytes`.
+    fn dynamic_golden_bytes() -> Vec<u8> {
+        let v1 = golden_bytes();
+        let length = u32::from_le_bytes(v1[16..20].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&v1[20..20 + length]).unwrap();
+        let json = format!(
+            r#"{},"dynamics":{{"time_step":0.03,"d_t":10.98,"d_r":0.02,
+            "viscosity":0.00089,"model":"given","precision":"F16"}}}}"#,
+            json.trim_end().strip_suffix('}').unwrap()
+        );
+        let mut bytes = b"DUELLO-TRAJ\0".to_vec();
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend((json.len() as u32).to_le_bytes());
+        bytes.extend(json.as_bytes());
+        bytes.extend(&v1[20 + length..]);
+        bytes
+    }
+
+    #[test]
+    fn dynamic_golden_bytes_decode() {
+        let (restored_header, frames) = read_all(&dynamic_golden_bytes());
+        assert_eq!(restored_header.dynamics, Some(dynamic_header()));
+        assert_eq!((frames[0].copy, frames[0].sweep), (2, 1400));
+    }
+
+    /// XTC times: sweeps for equilibrium runs, proposal-clock ps for
+    /// dynamic ones (sweep 1400 × 0.03 ns = 42 000 ps).
+    #[test]
+    fn xtc_time_is_in_picoseconds_only_for_dynamics() {
+        let time = |bytes: &[u8]| {
+            let mut xtc = Vec::new();
+            to_xtc(bytes, &mut xtc, None).unwrap();
+            xtc_frames(&xtc)[0].time
+        };
+        assert_eq!(time(&golden_bytes()), 1400.0);
+        assert_eq!(time(&dynamic_golden_bytes()), 42_000.0);
+    }
+
+    fn python_reader(bytes: &[u8]) -> Option<String> {
         let script = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/scripts/read_nbody_trajectory.py"
         );
-        let path = std::env::temp_dir().join(format!("duello_golden_{}.traj", std::process::id()));
-        std::fs::write(&path, golden_bytes()).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "duello_golden_{}_{}.traj",
+            std::process::id(),
+            bytes.len()
+        ));
+        std::fs::write(&path, bytes).unwrap();
         let output = std::process::Command::new("python3")
             .arg("-I")
             .arg(script)
@@ -521,16 +643,35 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let Ok(output) = output else {
             eprintln!("python3 not found; skipping");
-            return;
+            return None;
         };
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let stdout = String::from_utf8(output.stdout).unwrap();
+        Some(String::from_utf8(output.stdout).unwrap().trim().to_string())
+    }
+
+    #[test]
+    fn python_reader_decodes_dynamic_trajectories() {
+        let Some(stdout) = python_reader(&dynamic_golden_bytes()) else {
+            return;
+        };
         assert_eq!(
-            stdout.trim(),
+            stdout,
+            "frames=1 bodies=1 copy=2 sweep=1400 box=50.0 first=1.0,2.0,3.0,0.0,0.0,0.0,1.0 time_ps=42000.0"
+        );
+    }
+
+    /// The documented Python reader must agree with the Rust one.
+    #[test]
+    fn python_reader_decodes_the_golden_bytes() {
+        let Some(stdout) = python_reader(&golden_bytes()) else {
+            return;
+        };
+        assert_eq!(
+            stdout,
             "frames=1 bodies=1 copy=2 sweep=1400 box=50.0 first=1.0,2.0,3.0,0.0,0.0,0.0,1.0"
         );
     }

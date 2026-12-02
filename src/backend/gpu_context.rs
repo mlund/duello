@@ -283,14 +283,56 @@ impl GpuContext {
         read_staging(&f.staging)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
-    )]
     /// The buffers' contents, concatenated, after all submitted work; an
     /// error rather than a panic, since browsers can lose the device. Each
     /// buffer needs `COPY_SRC`.
     pub async fn read_buffers(&self, buffers: &[&wgpu::Buffer]) -> anyhow::Result<Vec<u8>> {
+        let (submission, bytes) = self.stage(buffers);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = submission;
+        bytes.await
+    }
+
+    /// As [`Self::read_buffers`], but never waits: natively the result
+    /// arrives through [`Self::poll`], in a browser by itself.
+    pub fn read_later(
+        &self,
+        buffers: &[&wgpu::Buffer],
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + 'static {
+        self.stage(buffers).1
+    }
+
+    /// Resolves once everything submitted so far has run; natively only
+    /// through [`Self::poll`]. An error if the device is lost first.
+    pub fn work_done(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + 'static {
+        let (sender, done) = futures_channel::oneshot::channel();
+        self.queue.on_submitted_work_done(move || {
+            let _ = sender.send(());
+        });
+        async move { done.await.map_err(|_| anyhow::anyhow!("the GPU was lost")) }
+    }
+
+    /// Runs callbacks of finished work without waiting for any; an error
+    /// if the device was lost.
+    pub fn poll(&self) -> anyhow::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Poll)?;
+        Ok(())
+    }
+
+    /// Copies `buffers` into one staging buffer and requests its mapping.
+    fn stage(
+        &self,
+        buffers: &[&wgpu::Buffer],
+    ) -> (
+        wgpu::SubmissionIndex,
+        impl std::future::Future<Output = anyhow::Result<Vec<u8>>> + 'static,
+    ) {
         let size = buffers.iter().map(|b| b.size()).sum();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Readback"),
@@ -312,27 +354,19 @@ impl GpuContext {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = sender.send(r);
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        })?;
-        #[cfg(target_arch = "wasm32")]
-        let _ = submission;
-        mapped.await??;
-        let bytes = staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .to_vec();
-        staging.unmap();
-        Ok(bytes)
+        let bytes = async move {
+            mapped.await??;
+            let bytes = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .to_vec();
+            staging.unmap();
+            Ok(bytes)
+        };
+        (submission, bytes)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
-    )]
     /// Catches allocation and validation failures from here until
     /// [`ErrorScopes::pop`], instead of losing the device: WebGPU can't
     /// report free memory up front.
@@ -366,20 +400,12 @@ impl GpuContext {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
-)]
 /// Open error scopes; see [`GpuContext::error_scopes`].
 pub(crate) struct ErrorScopes {
     out_of_memory: wgpu::ErrorScopeGuard,
     invalid: wgpu::ErrorScopeGuard,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
-)]
 /// Why work inside [`ErrorScopes`] failed.
 #[derive(Debug)]
 pub(crate) enum ScopeError {
@@ -388,10 +414,6 @@ pub(crate) enum ScopeError {
 }
 
 impl ErrorScopes {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by dmc::propagator, wired in by the facade")
-    )]
     /// Scopes pop in reverse order; out-of-memory wins, as the likelier cause.
     pub async fn pop(self) -> Result<(), ScopeError> {
         let invalid = self.invalid.pop().await;

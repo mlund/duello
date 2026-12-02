@@ -9,6 +9,8 @@ use duello::nbody::{
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+mod dynamic;
+
 #[derive(clap::Args)]
 pub struct NBodyArgs {
     /// Homo-dimer session (.duello.zip) from `duello scan --savescan`
@@ -61,6 +63,8 @@ pub struct NBodyArgs {
     /// Output prefix: writes PREFIX.csv, PREFIX.rdf.csv (g(r)) and PREFIX.traj
     #[arg(short = 'o', long, default_value = "nbody")]
     output: PathBuf,
+    #[command(flatten)]
+    dynamic: dynamic::DynamicArgs,
 }
 
 impl NBodyArgs {
@@ -92,10 +96,23 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
         "--sweeps and --frame-interval must be positive"
     );
     let bytes = std::fs::read(&args.scan).with_context(|| args.scan.display().to_string())?;
-    let archive = Bundle::from_zip(&bytes)?
+    // The whole session, as dynamics may take its structure.
+    let bundle = Bundle::from_zip(&bytes)?;
+    let archive = bundle
         .scan
         .with_context(|| format!("{} holds no scan", args.scan.display()))?;
     let mut run = NBodyRun::start(&archive, spec(args), RESIDUE_FORM_FACTORS)?;
+    if args.dynamic.enabled() {
+        let session = &bundle.session;
+        return dynamic::run(
+            &args.dynamic,
+            session,
+            &archive,
+            &mut run,
+            args.seed,
+            &args.output,
+        );
+    }
     let progress = drive(&mut run, args)?;
     if !progress.recording {
         log::warn!("Trajectory reached its size cap; later frames are not recorded");
@@ -155,7 +172,7 @@ fn drive(run: &mut NBodyRun, args: &NBodyArgs) -> Result<Progress> {
     }
 }
 
-fn log_equilibration(equilibrated: bool, (translation, rotation): (f64, f64)) {
+pub(super) fn log_equilibration(equilibrated: bool, (translation, rotation): (f64, f64)) {
     log::info!("Move steps: {translation:.2} Å, {rotation:.3} rad");
     if equilibrated {
         log::info!("Equilibrated; production started");
