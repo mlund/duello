@@ -70,9 +70,9 @@ fn scan_homo_dimer_b2() {
         "cppm/cppm-p18.xyz",
         &example("cppm/cppm-p18.xyz"),
     ));
-    // HalfTurn grid (format 12); the legacy grid gave -263662.97 here: a
+    // HalfTurn grid (format 12); the legacy grid gave -263662.87 here: a
     // coarse-quadrature shift that closes to 0.7% at --max-ndiv 4.
-    assert_rel_eq(b2(&dir), -361176.0786028473);
+    assert_rel_eq(b2(&dir), -361175.83116591466);
 }
 
 /// The same molecule under two paths takes the hetero-dimer branch (separate loads,
@@ -88,7 +88,7 @@ fn hetero_branch_matches_legacy_homo_dimer() {
         "cppm/cppm-p18.xyz",
         Path::new("copy.xyz"),
     ));
-    assert_rel_eq(b2(&hetero), -263662.97040675435);
+    assert_rel_eq(b2(&hetero), -263662.8657410068);
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn atom_scan_b2() {
         .arg(example("cppm/topology.yaml"))
         .args(["--rmin", "24", "--rmax", "30"])
         .args(&COARSE[..6])); // atom-scan has no --backend
-    assert_rel_eq(b2(&dir), 4971.167881205227);
+    assert_rel_eq(b2(&dir), 4971.164926788828);
 }
 
 /// CIF input runs through cgkitten. Titration is stochastic, so only check that the

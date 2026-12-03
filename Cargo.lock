@@ -1614,7 +1614,7 @@ dependencies = [
 [[package]]
 name = "icotable"
 version = "0.4.0"
-source = "git+https://github.com/mlund/icotable.git?rev=f3eb7f4#f3eb7f428ea85df1519faf8dac925d95eb14c090"
+source = "git+https://github.com/mlund/icotable.git?rev=2cba994#2cba994f38ba71ed4f73d7c563022b243bfb4897"
 dependencies = [
  "anyhow",
  "bincode",

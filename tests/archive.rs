@@ -36,7 +36,7 @@ fn cli_scan_archive_loads_with_its_results() {
     let archive = bundle.scan.unwrap();
 
     // Same golden B2 as characterization.rs::scan_homo_dimer_b2.
-    let expected = -361176.0786028473;
+    let expected = -361175.83116591466;
     assert!(((archive.virial.b2() - expected) / expected).abs() < 1e-9);
     assert!(archive.settings.homo_dimer);
     assert_eq!(archive.settings.ionic_strength, 0.05);
