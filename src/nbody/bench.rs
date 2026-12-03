@@ -175,7 +175,8 @@ mod gpu {
     use wgpu::util::DeviceExt;
 
     /// Each thread evaluates `iterations` random in-table pairs exactly as
-    /// PairEnergy does: inverse_orient and lookup, for both orders.
+    /// PairEnergy does: one `icotable_pair_energy`, which takes the convention
+    /// from the table (one lookup for HalfTurn, two orders for legacy Exchange).
     const KERNEL: &str = "
         @group(0) @binding(0) var<storage, read> words: array<u32>;
         @group(0) @binding(1) var<storage, read> energies: array<u32>;
@@ -208,11 +209,8 @@ mod gpu {
                 let sep = unit(&state) * r;
                 let qa = quaternion(&state);
                 let qb = quaternion(&state);
-                let f = icotable_inverse_orient(sep, qa, qb);
-                let b = icotable_inverse_orient(-sep, qb, qa);
-                let u1 = icotable_lookup(f.r, f.omega, f.dir_a, f.dir_b, params.y);
-                let u2 = icotable_lookup(b.r, b.omega, b.dir_a, b.dir_b, params.y);
-                if u1.repulsive == 0u && u2.repulsive == 0u { sum += 0.5 * (u1.energy + u2.energy); }
+                let u = icotable_pair_energy(sep, qa, qb, params.y);
+                if u.repulsive == 0u { sum += u.energy; }
             }
             out[id.x] = sum;
         }

@@ -68,37 +68,26 @@ impl PairGroups {
     }
 }
 
-/// Apply the same orientation transform as `orient_structures`, but in f32/glam.
-///
-/// Returns the final position of molecule B's atom after rotation and translation.
-/// The sequence is: rotate by q1*q2, translate along z by r, then rotate by q3.
-pub fn orient_position_f32(pos: glam::Vec3, pose: &PoseParams) -> glam::Vec3 {
-    let zaxis = glam::Vec3::Z;
-    let neg_zaxis = glam::Vec3::NEG_Z;
+/// A pose in f32/glam, converted once so each atom costs one rotation.
+pub(super) struct GlamPose {
+    q_b: glam::Quat,
+    separation: glam::Vec3,
+}
 
-    let vertex_i = glam::Vec3::new(
-        pose.vertex_i.x as f32,
-        pose.vertex_i.y as f32,
-        pose.vertex_i.z as f32,
-    )
-    .normalize();
-    let vertex_j = glam::Vec3::new(
-        pose.vertex_j.x as f32,
-        pose.vertex_j.y as f32,
-        pose.vertex_j.z as f32,
-    )
-    .normalize();
+impl From<&PoseParams> for GlamPose {
+    fn from(pose: &PoseParams) -> Self {
+        let q = pose.q_b().quaternion();
+        let s = pose.separation();
+        Self {
+            q_b: glam::Quat::from_xyzw(q.i as f32, q.j as f32, q.k as f32, q.w as f32),
+            separation: glam::Vec3::new(s.x as f32, s.y as f32, s.z as f32),
+        }
+    }
+}
 
-    // glam::from_rotation_arc handles anti-parallel vectors correctly
-    let q1 = glam::Quat::from_rotation_arc(vertex_j, neg_zaxis);
-    let q2 = glam::Quat::from_axis_angle(zaxis, pose.omega as f32);
-    let q3 = glam::Quat::from_rotation_arc(zaxis, vertex_i);
-    let q12 = q1 * q2;
-    let r_vec = glam::Vec3::new(0.0, 0.0, pose.r as f32);
-
-    let rotated = q12 * pos;
-    let translated = rotated + r_vec;
-    q3 * translated
+/// [`PoseParams::place`] in f32.
+pub(super) fn place_f32(pose: &GlamPose, p: glam::Vec3) -> glam::Vec3 {
+    pose.q_b * p + pose.separation
 }
 
 /// SIMD backend for energy calculations.
@@ -217,9 +206,8 @@ impl SimdBackend {
 
     /// Compute energy for a single pose using SIMD with pair grouping.
     ///
-    /// The quaternion orientation sequence here mirrors `orient_structures` in icoscan.rs
-    /// but uses f32/glam instead of f64/nalgebra to enable SIMD vectorization.
-    /// Both must produce equivalent rotations — see `test_simd_cpu_orientation_agreement`.
+    /// Places B as [`PoseParams::place`] does, in f32/glam for SIMD; see
+    /// `backends_place_b_at_q_b_and_separation`.
     ///
     /// Note: spline and Coulomb energies are accumulated separately (batched SIMD vs scalar),
     /// so f32 summation order differs slightly from the GPU backend. This is expected and
@@ -229,14 +217,14 @@ impl SimdBackend {
     fn compute_energy_simd(&self, pose: &PoseParams) -> (f32, bool) {
         let n_b = self.pos_b_x.len();
 
-        // Transform all B positions using the same rotation sequence as orient_structures
+        let glam_pose = GlamPose::from(pose);
         let mut trans_b_x = Vec::with_capacity(n_b);
         let mut trans_b_y = Vec::with_capacity(n_b);
         let mut trans_b_z = Vec::with_capacity(n_b);
 
         for j in 0..n_b {
             let pos_b = glam::Vec3::new(self.pos_b_x[j], self.pos_b_y[j], self.pos_b_z[j]);
-            let final_pos = orient_position_f32(pos_b, pose);
+            let final_pos = place_f32(&glam_pose, pos_b);
             trans_b_x.push(final_pos.x);
             trans_b_y.push(final_pos.y);
             trans_b_z.push(final_pos.z);

@@ -575,7 +575,10 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
     assert!(entry_json(&zip, "twobody/scan.json")["settings"]
         .get("cutoff")
         .is_none());
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
+    assert_eq!(
+        entry_json(&zip, "manifest.json")["version"],
+        manifest::FORMAT_VERSION
+    );
 
     let v9 = with_version(&zip, 9);
     let v9 = with_entry_edited(&v9, "twobody/scan.json", |_, bytes| {
@@ -608,7 +611,10 @@ fn a_session_with_dynamics_round_trips() {
 #[test]
 fn a_version_10_session_opens_without_dynamics() {
     let zip = full().to_zip(&Extracts::default()).unwrap();
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 11);
+    assert_eq!(
+        entry_json(&zip, "manifest.json")["version"],
+        manifest::FORMAT_VERSION
+    );
     let v10 = with_version(&zip, 10);
     let restored = Bundle::from_zip(&v10).unwrap();
     assert!(restored.dynamics.is_none() && restored.dynamic_trajectory.is_none());
@@ -629,4 +635,36 @@ fn the_diffusion_extract_has_the_documented_columns() {
     assert_eq!(rows.len(), 3);
     assert!(rows[1].starts_with("0.1,6,"), "{}", rows[1]);
     assert!(csv.contains("proposal clock"));
+}
+
+/// Format 12 marks homodimer tables written in HalfTurn coordinates.
+#[test]
+fn new_archive_is_version_12() {
+    let bundle = Bundle {
+        scan: Some(archive()),
+        ..Default::default()
+    };
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 12);
+}
+
+// Invariant D4: a format-11 homodimer archive, a legacy Exchange table with
+// asymmetric slabs, still loads as written.
+#[test]
+fn format_11_legacy_exchange_archive_reads() {
+    let mut scan = archive();
+    scan.settings.homo_dimer = true;
+    let mut meta = scan.table.metadata.clone().unwrap_or_default();
+    meta.point_group = icotable::PointGroup::Exchange;
+    scan.table.metadata = Some(meta);
+    let bundle = Bundle {
+        scan: Some(scan),
+        ..Default::default()
+    };
+    let zip = with_version(&bundle.to_zip(&Extracts::default()).unwrap(), 11);
+    let restored = Bundle::from_zip(&zip).unwrap().scan.unwrap();
+    let original = bundle.scan.unwrap();
+    assert_same_scan(&restored, &original);
+    let pg = restored.table.metadata.unwrap().point_group;
+    assert_eq!(pg, icotable::PointGroup::Exchange);
 }

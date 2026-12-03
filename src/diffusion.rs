@@ -647,9 +647,31 @@ fn zwanzig(energies: &[f64], beta: f64) -> Option<(f64, f64, usize)> {
     Some((d_ratio, true_log_avg_minus.exp(), n))
 }
 
+/// Energies at R-bin `ri`, as [`icotable::Table6DAdaptive::energies_at_r`],
+/// exchange-symmetrized when the table needs it.
+///
+/// Only legacy [`icotable::PointGroup::Exchange`] tables do: their exchange
+/// pairs (vi, vj, ω) with (vj, vi, −ω), which the stored data doesn't satisfy.
+/// HalfTurn exchange keeps ω and the scan stores symmetric slabs, so there is
+/// nothing to restore, and the legacy pairing would mix unrelated states.
+fn slice_energies(
+    table: &icotable::Table6DAdaptive<f32>,
+    ri: usize,
+) -> Option<(Vec<f64>, &icotable::adaptive::MeshLevel)> {
+    let (mut energies, level) = table.energies_at_r(ri)?;
+    let legacy_exchange = table
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.point_group == icotable::PointGroup::Exchange);
+    if legacy_exchange {
+        symmetrize_exchange(&mut energies, level.len(), table.n_omega);
+    }
+    Some((energies, level))
+}
+
 /// Symmetrize energies for homo-dimer exchange: U_sym(vi,vj,oi) = ½[U(vi,vj,oi) + U(vj,vi,-oi)].
 ///
-/// The inverse_orient decomposition is asymmetric, so the raw table data doesn't
+/// Legacy-twist coordinates are asymmetric, so a legacy table's raw data doesn't
 /// satisfy exchange symmetry even for identical molecules. This restores it by
 /// averaging each pair of exchanged states, matching faunus's double-lookup approach.
 fn symmetrize_exchange(energies: &mut [f64], n_v: usize, n_omega: usize) {
@@ -746,27 +768,20 @@ fn marginal_zwanzig(energies: &[f64], n_v: usize, n_omega: usize, beta: f64) -> 
 /// Compute diffusion analysis at a single R-slice.
 ///
 /// `free_evals` maps n_vertices → pre-computed free-diffusion eigenmodes.
-/// `homo_dimer`: apply exchange symmetrization for identical molecules.
 fn diffusion_at_r(
     table: &icotable::Table6DAdaptive<f32>,
     ri: usize,
     beta: f64,
     free_evals: &std::collections::HashMap<usize, Vec<EigenMode>>,
-    homo_dimer: bool,
 ) -> Result<DiffusionResult> {
     let r = table.rmin + ri as f64 * table.dr;
     let n_omega = table.n_omega;
 
-    let (mut energies, level) = table
-        .energies_at_r(ri)
+    let (energies, level) = slice_energies(table, ri)
         .ok_or_else(|| anyhow::anyhow!("R-slice {ri} is fully repulsive or out of range"))?;
 
     let n_v = level.len();
     let n_total = n_v * n_v * n_omega;
-
-    if homo_dimer {
-        symmetrize_exchange(&mut energies, n_v, n_omega);
-    }
 
     let (dr_zwanzig, boltzmann_weight, n_active) = zwanzig(&energies, beta)
         .ok_or_else(|| anyhow::anyhow!("No finite energies at R={r:.1}"))?;
@@ -836,17 +851,9 @@ fn diffusion_at_r(
     })
 }
 
-/// Scan all R-slices in parallel at a given temperature.
-///
-/// `homo_dimer`: apply exchange symmetrization U(vi,vj,ω) ↔ U(vj,vi,−ω).
-pub fn diffusion_scan(
-    table: &icotable::Table6DAdaptive<f32>,
-    beta: f64,
-    homo_dimer: bool,
-) -> Vec<DiffusionResult> {
-    if homo_dimer {
-        info!("Applying exchange symmetrization (homo-dimer)");
-    }
+/// Scan all R-slices in parallel at a given temperature. Legacy homodimer
+/// tables are exchange-symmetrized first; see `slice_energies`.
+pub fn diffusion_scan(table: &icotable::Table6DAdaptive<f32>, beta: f64) -> Vec<DiffusionResult> {
     // One set per mesh level (depends only on graph topology)
     let free_evals: std::collections::HashMap<usize, Vec<EigenMode>> = table
         .levels
@@ -868,7 +875,7 @@ pub fn diffusion_scan(
     let mut results: Vec<DiffusionResult> = (0..n_r)
         .into_par_iter()
         .progress_count(n_r as u64)
-        .filter_map(|ri| diffusion_at_r(table, ri, beta, &free_evals, homo_dimer).ok())
+        .filter_map(|ri| diffusion_at_r(table, ri, beta, &free_evals).ok())
         .collect();
 
     results.sort_by(|a, b| a.r.partial_cmp(&b.r).unwrap());
@@ -889,7 +896,6 @@ pub fn diffusion_scan(
 pub fn export_generator_matrices(
     table: &icotable::Table6DAdaptive<f32>,
     beta: f64,
-    homo_dimer: bool,
     dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -935,15 +941,11 @@ pub fn export_generator_matrices(
         let r = table.rmin + ri as f64 * table.dr;
         let n_omega = table.n_omega;
 
-        let Some((mut energies, level)) = table.energies_at_r(ri) else {
+        let Some((energies, level)) = slice_energies(table, ri) else {
             continue;
         };
         let n_v = level.len();
         let n_total = n_v * n_v * n_omega;
-
-        if homo_dimer {
-            symmetrize_exchange(&mut energies, n_v, n_omega);
-        }
 
         let active = ActiveStates::new(Some((&energies, beta)), n_v, n_omega);
         let mat = build_generator(&active, level, Some((&energies, beta)));
@@ -1148,6 +1150,71 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
     use icotable::adaptive::MeshLevel;
+
+    /// Slabs symmetric in (vi, vj) but not under legacy exchange, which also
+    /// negates ω, so only a legacy symmetrization would change them.
+    fn exchange_table(pg: icotable::PointGroup) -> icotable::Table6DAdaptive<f32> {
+        let mut builder = icotable::AdaptiveBuilder::new(
+            5.0,
+            7.0,
+            1.0,
+            std::f64::consts::TAU / 4.0,
+            0,
+            1e-12,
+            1.0,
+        );
+        for ri in 0..builder.n_r() {
+            let n_v = builder.current_n_vertices();
+            for oi in 0..builder.n_omega() {
+                let data: Vec<f64> = (0..n_v * n_v)
+                    .map(|k| -((k / n_v + k % n_v) as f64) - 0.3 * oi as f64)
+                    .collect();
+                builder.set_slab(ri, oi, &data);
+            }
+            builder.finish_r_slice(ri);
+        }
+        let mut table = builder.build();
+        table.metadata = Some(icotable::TableMetadata {
+            point_group: pg,
+            ..Default::default()
+        });
+        table
+    }
+
+    // Invariant D4: HalfTurn exchange only swaps directions, which its
+    // symmetric slabs already satisfy; the legacy (vj, vi, −ω) pairing would
+    // mix unrelated states.
+    #[test]
+    fn half_turn_table_is_not_symmetrized() {
+        let table = exchange_table(icotable::PointGroup::ExchangeHalfTurn);
+        let (energies, _) = slice_energies(&table, 0).unwrap();
+        assert_eq!(energies, table.energies_at_r(0).unwrap().0);
+    }
+
+    // Invariant D4: legacy Exchange tables are symmetrized as before.
+    #[test]
+    fn legacy_exchange_is_still_symmetrized() {
+        let table = exchange_table(icotable::PointGroup::Exchange);
+        let (energies, level) = slice_energies(&table, 0).unwrap();
+        assert_ne!(energies, table.energies_at_r(0).unwrap().0);
+        let (n_v, n_omega) = (level.len(), table.n_omega);
+        for vi in 0..n_v {
+            for vj in 0..n_v {
+                for oi in 0..n_omega {
+                    let fwd = energies[state_index(vi, vj, oi, n_v, n_omega)];
+                    let swap = (n_omega - oi) % n_omega;
+                    let rev = energies[state_index(vj, vi, swap, n_v, n_omega)];
+                    assert_relative_eq!(fwd, rev, epsilon = 1e-9);
+                }
+            }
+        }
+        // Asymmetric tables are left alone.
+        let table = exchange_table(icotable::PointGroup::Asymmetric);
+        assert_eq!(
+            slice_energies(&table, 0).unwrap().0,
+            table.energies_at_r(0).unwrap().0
+        );
+    }
 
     // --- Zwanzig tests ---
 

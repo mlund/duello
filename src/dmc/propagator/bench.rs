@@ -204,6 +204,7 @@ fn half_precision_diffuses_as_full() {
             copies,
             seed,
             half,
+            pair_cache: true,
         };
         let limits = gpu.device.limits();
         let build = Propagator::build(gpu.clone(), spec, &limits, Mode::Sampling, &[]);

@@ -15,7 +15,7 @@
 //! CPU backend for energy calculations.
 
 use super::{EnergyBackend, PoseParams};
-use crate::{energy::PairMatrix, icoscan::orient_structures, structure::Structure};
+use crate::{energy::PairMatrix, structure::Structure};
 
 /// CPU backend for energy calculations.
 ///
@@ -49,15 +49,9 @@ impl CpuBackend {
 
 impl EnergyBackend for CpuBackend {
     fn compute_energy(&self, pose: &PoseParams) -> f64 {
-        let (oriented_a, oriented_b) = orient_structures(
-            pose.r,
-            pose.omega,
-            &pose.vertex_i,
-            &pose.vertex_j,
-            &self.ref_a,
-            &self.ref_b,
-        );
-        self.pair_matrix.sum_energy(&oriented_a, &oriented_b)
+        let mut oriented_b = self.ref_b.clone();
+        oriented_b.transform(|p| pose.place(&p));
+        self.pair_matrix.sum_energy(&self.ref_a, &oriented_b)
     }
 
     fn kind(&self) -> super::ScanBackend {

@@ -61,6 +61,11 @@ pub(super) struct Propagator {
     /// Per-move outcomes of a scripted run.
     #[cfg(test)]
     trace: Option<wgpu::Buffer>,
+    /// Current pair energies, and the pass that recomputes them, for tests.
+    #[cfg(test)]
+    cache: Option<wgpu::Buffer>,
+    #[cfg(test)]
+    audit: wgpu::ComputePipeline,
     copies: usize,
     box_length: f64,
     /// Moves of every copy queued; dispatches may stop mid-sweep.
@@ -88,6 +93,7 @@ impl Propagator {
             copies,
             seed,
             half: false,
+            pair_cache: true,
         };
         let limits = gpu.device.limits();
         Self::build(gpu, spec, &limits, Mode::Sampling, &[]).await
@@ -102,7 +108,14 @@ impl Propagator {
     ) -> Result<Self, DynamicsError> {
         let n_bodies = check_start(&spec)?;
         let beta = beta_of(spec.table).map_err(|e| DynamicsError::BadStart(e.to_string()))?;
-        let (layout, table) = pack(spec.table, n_bodies, spec.copies, limits, spec.half)?;
+        let (layout, table) = pack(
+            spec.table,
+            n_bodies,
+            spec.copies,
+            limits,
+            spec.half,
+            spec.pair_cache,
+        )?;
         let params = params(&spec, n_bodies, beta, &layout);
         let scopes = gpu.error_scopes();
         let kernel = Kernel::upload(&gpu, &layout, &table, &spec, params, mode, extra);
@@ -122,6 +135,10 @@ impl Propagator {
             params,
             #[cfg(test)]
             trace: None,
+            #[cfg(test)]
+            cache: kernel.cache,
+            #[cfg(test)]
+            audit: kernel.audit,
             copies: spec.copies,
             box_length: spec.box_length,
             moves: 0,
@@ -197,6 +214,7 @@ impl Propagator {
             copies: 1,
             seed: 0,
             half: false,
+            pair_cache: true,
         };
         let limits = gpu.device.limits();
         let mut p = Self::build(gpu, spec, &limits, Mode::Scripted, &[&script, &trace]).await?;
@@ -238,7 +256,9 @@ pub(super) fn estimate(
     copies: usize,
     limits: &wgpu::Limits,
 ) -> Result<GpuStatus, DynamicsError> {
-    Ok(status(&pack(table, n_bodies, copies, limits, false)?.0))
+    Ok(status(
+        &pack(table, n_bodies, copies, limits, false, true)?.0,
+    ))
 }
 
 fn status(l: &Layout) -> GpuStatus {
@@ -379,6 +399,9 @@ struct Spec<'a> {
     seed: u64,
     /// Pack the table's energies in f16 even when f32 would fit.
     half: bool,
+    /// Cache current pair energies when they fit; off, every move looks up
+    /// both poses (tests compare the two).
+    pair_cache: bool,
 }
 
 /// Refuses what the kernel can't run correctly (I8): it assumes
@@ -462,6 +485,9 @@ struct Kernel {
     group: wgpu::BindGroup,
     params: wgpu::Buffer,
     state: [wgpu::Buffer; 3],
+    /// The bind group keeps it alive; tests read it back.
+    #[cfg(test)]
+    cache: Option<wgpu::Buffer>,
 }
 
 impl Kernel {
@@ -476,11 +502,12 @@ impl Kernel {
         mode: Mode,
         extra: &[&wgpu::Buffer],
     ) -> Self {
-        let bindings = kernel::bindings(layout.energy_chunks, mode);
+        let cached = layout.pair_cache_bytes > 0;
+        let bindings = kernel::bindings(layout.energy_chunks, cached, mode);
         let compile = |label, entry| {
             gpu.pipeline(
                 label,
-                &kernel::source(layout.energy_chunks, mode, entry),
+                &kernel::source(layout.energy_chunks, cached, mode, entry),
                 &bindings,
             )
         };
@@ -493,11 +520,20 @@ impl Kernel {
             .map(|c| gpu.storage("dmc energies", bytemuck::cast_slice(c)))
             .collect();
         let state = upload_state(gpu, spec.start, spec.copies);
+        // Filled by the start audit before any sweep reads it.
+        let cache = cached.then(|| {
+            gpu.init_buffer(
+                "dmc pair cache",
+                &vec![0u8; layout.pair_cache_bytes as usize],
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            )
+        });
         let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let params = gpu.init_buffer("dmc params", bytemuck::bytes_of(&params), usage);
         let mut bound: Vec<&wgpu::Buffer> = vec![&words];
         bound.extend(&chunks);
         bound.extend(&state);
+        bound.extend(&cache);
         bound.push(&params);
         bound.extend(extra);
         let group = gpu.bind_group(&bind_layout, &bound);
@@ -507,6 +543,8 @@ impl Kernel {
             group,
             params,
             state,
+            #[cfg(test)]
+            cache,
         }
     }
 }
@@ -520,9 +558,17 @@ fn pack(
     copies: usize,
     limits: &wgpu::Limits,
     half: bool,
+    pair_cache: bool,
 ) -> Result<(Layout, GpuTable), DynamicsError> {
     let full = GpuTable::new(table).map_err(packing)?;
-    let layout = budget(table_size(&full), n_bodies, copies, limits, half)?;
+    let layout = budget(
+        table_size(&full),
+        n_bodies,
+        copies,
+        limits,
+        half,
+        pair_cache,
+    )?;
     let packed = match layout.precision {
         Precision::F32 => full,
         Precision::F16 => {
@@ -917,13 +963,13 @@ pub(crate) mod tests {
 
     /// Whether a pair sits within f32 reach of a lookup discontinuity: the
     /// table's R bin edges (5, 5.5, 6.5, 7.5, 8 Å) or a dihedral bin edge in
-    /// either lookup order.
-    fn near_edge(a: &Pose, b: &Pose, l: f64) -> bool {
+    /// either lookup order of the table's twist.
+    fn near_edge(twist: icotable::Twist, a: &Pose, b: &Pose, l: f64) -> bool {
         let sep = kernel_minimum_image(b.position - a.position, l);
         let r = sep.norm();
         let step = std::f64::consts::TAU / 4.0;
         let near_omega = |sep: &Vector3, qa, qb| {
-            let (_, omega, _, _) = icotable::inverse_orient(sep, qa, qb);
+            let (_, omega, _, _) = twist.inverse_orient(sep, qa, qb);
             let x = (omega / step + 0.5).rem_euclid(1.0);
             x.min(1.0 - x) < 1e-3
         };
@@ -946,11 +992,13 @@ pub(crate) mod tests {
         l: f64,
     ) -> (f64, u32, bool, f64) {
         use crate::nbody::PairValue;
+        use icotable::lookup::Lookup6D;
+        let twist = energy.table().twist();
         let (mut du, mut flags, mut near, mut scale) = (0.0, 0, false, 0.0);
         let step = kernel_minimum_image(trial.position - poses[i].position, l);
         for (_, other) in poses.iter().enumerate().filter(|(j, _)| *j != i) {
             flags |= u32::from(crosses(other.position - poses[i].position, step, l));
-            near |= near_edge(&poses[i], other, l) || near_edge(trial, other, l);
+            near |= near_edge(twist, &poses[i], other, l) || near_edge(twist, trial, other, l);
             match (
                 energy.energy(&poses[i], other, l),
                 energy.energy(trial, other, l),
@@ -1115,6 +1163,7 @@ pub(crate) mod tests {
                 copies: 1,
                 seed: 0,
                 half: false,
+                pair_cache: true,
             };
             let err = check_start(&spec);
             assert!(
@@ -1156,6 +1205,7 @@ pub(crate) mod tests {
                 copies,
                 seed: 0,
                 half: false,
+                pair_cache: true,
             };
             let err = check_start(&spec);
             assert!(matches!(err, Err(DynamicsError::BadStart(_))), "{err:?}");
@@ -1168,7 +1218,8 @@ pub(crate) mod tests {
                 start: std::slice::from_ref(&ok),
                 copies: 3,
                 seed: 0,
-                half: false
+                half: false,
+                pair_cache: true
             }),
             Ok(4)
         );
@@ -1183,6 +1234,7 @@ pub(crate) mod tests {
             copies: 1,
             seed: 0,
             half: false,
+            pair_cache: true,
         });
         assert!(
             matches!(err, Err(DynamicsError::StepTooLarge { .. })),
@@ -1235,9 +1287,9 @@ pub(crate) mod tests {
         assert_ne!(run(1 << 32, &[1]), run(0, &[1]));
     }
 
-    /// A propagator built as `build` does, but laid out for `limits` and
-    /// precision `half` instead of the device's: lets a test force several
-    /// energy chunks or the f16 table.
+    /// A propagator built as `build` does, but laid out for `limits`, with
+    /// (f16 energies, pair cache) chosen instead of the device's defaults:
+    /// lets a test force several energy chunks, the f16 table or no cache.
     fn build_with(
         gpu: &Arc<GpuContext>,
         energy: &PairEnergy,
@@ -1245,7 +1297,7 @@ pub(crate) mod tests {
         copies: usize,
         seed: u64,
         limits: &wgpu::Limits,
-        half: bool,
+        (half, pair_cache): (bool, bool),
     ) -> Propagator {
         let box_length = start[0].box_length;
         let spec = Spec {
@@ -1256,6 +1308,7 @@ pub(crate) mod tests {
             copies,
             seed,
             half,
+            pair_cache,
         };
         let build = Propagator::build(gpu.clone(), spec, limits, Mode::Sampling, &[]);
         pollster::block_on(build).unwrap()
@@ -1271,7 +1324,7 @@ pub(crate) mod tests {
         let n_energies = GpuTable::new(energy.table()).unwrap().energies().len() as u64;
         let start = [spaced_frame(12, 20.0, 6.0, 13)];
         let run = |limits: &wgpu::Limits, half| {
-            let mut p = build_with(&gpu, &energy, &start, 4, 9, limits, half);
+            let mut p = build_with(&gpu, &energy, &start, 4, 9, limits, (half, true));
             p.advance(50);
             p.now()
         };
@@ -1281,9 +1334,156 @@ pub(crate) mod tests {
         small.max_storage_buffer_binding_size = 4 * n_energies.div_ceil(3);
         assert!(one.iter().map(|f| f.accepted).sum::<u64>() > 50);
         assert_eq!(bits(&one), bits(&run(&small, false)));
+        // Bindings for exactly those chunks: the cache gives way, f32 stays.
+        let tight = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: budget::OTHER_STORAGE_BINDINGS + 3,
+            ..small.clone()
+        };
+        let p = build_with(&gpu, &energy, &start, 4, 9, &tight, (false, true));
+        assert_eq!(p.layout.energy_chunks, 3);
+        assert_eq!(p.layout.precision, Precision::F32);
+        assert_eq!(p.layout.pair_cache_bytes, 0);
+        assert_eq!(bits(&one), bits(&run(&tight, false)));
         // f16 energies: same acceptances for the most part, no overlaps.
         let half = run(&gpu.device.limits(), true);
         assert!(half.iter().all(|f| f.old_overlaps == 0));
+    }
+
+    impl Propagator {
+        /// Each copy's cached N×N pair energies, as bits.
+        fn cached_pairs(&self) -> Vec<Vec<u32>> {
+            let n = self.params.n_bodies as usize;
+            let bytes =
+                pollster::block_on(self.gpu.read_buffers(&[self.cache.as_ref().unwrap()])).unwrap();
+            let words: &[u32] = bytemuck::cast_slice(&bytes);
+            words
+                .chunks(n * (n + 1))
+                .take(self.copies)
+                .map(|c| c[..n * n].to_vec())
+                .collect()
+        }
+
+        /// Refills the cache from the stored poses with the start audit's
+        /// pass, as `audit_start` runs it.
+        fn refill_cache(&self) {
+            let mut params = self.params;
+            for (first, rows) in dispatch_plan(1, params.n_bodies as usize, self.copies) {
+                at_move(&mut params, first, rows);
+                let bytes = bytemuck::bytes_of(&params);
+                self.gpu.queue.write_buffer(&self.params_buffer, 0, bytes);
+                self.gpu
+                    .dispatch(&self.audit, &self.group, [self.copies as u32, 1]);
+            }
+        }
+    }
+
+    /// Walls below 5.5 Å, anisotropic out to 8 Å, filled at each entry's
+    /// own pose so either lookup order describes the same configuration.
+    fn walled_physical(pg: icotable::PointGroup) -> PairEnergy {
+        let u = |a: &Pose, b: &Pose| {
+            let d = b.position - a.position;
+            let r = d.norm();
+            if r < 5.5 {
+                return f64::INFINITY;
+            }
+            let along = |q: &UnitQuaternion, v: Vector3| (q * Vector3::x()).dot(&v) / r;
+            2.0 * (along(&a.orientation, d) + along(&b.orientation, -d)) + 0.5 * (8.0 - r)
+        };
+        PairEnergy::new(test_tables::physical_table_in(pg, u)).unwrap()
+    }
+
+    /// The tables the cache tests run on: legacy, whose two lookup orders
+    /// disagree, and HalfTurn, whose slabs are symmetric.
+    fn cache_tables() -> [(&'static str, PairEnergy); 2] {
+        use icotable::PointGroup;
+        [
+            ("legacy", walled_table()),
+            ("half-turn", walled_physical(PointGroup::ExchangeHalfTurn)),
+        ]
+    }
+
+    /// Invariant: after any run of accepted and rejected moves, every cached
+    /// pair energy equals a fresh lookup of the poses now stored, bit for
+    /// bit, even on a legacy table whose two lookup orders round apart
+    /// (`ordered_pair`). The audit pass recomputes every pair in place.
+    /// N = 150 makes lanes stride over j in both the sweep and the commit.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn pair_cache_matches_fresh_lookups_after_sweeps() {
+        let Some(gpu) = gpu() else { return };
+        let limits = gpu.device.limits();
+        for (name, energy) in cache_tables() {
+            for (n, l) in [(12, 20.0), (150, 45.0)] {
+                let start = [spaced_frame(n, l, 6.0, 5)];
+                let mut p = build_with(&gpu, &energy, &start, 3, 21, &limits, (false, true));
+                let at_start = p.cached_pairs();
+                p.advance(40);
+                let now = p.now();
+                let accepted: u64 = now.iter().map(|f| f.accepted).sum();
+                let attempted: u64 = now.iter().map(|f| f.attempted).sum();
+                assert!(accepted > 10 && accepted < attempted, "{name} N={n}");
+                let cached = p.cached_pairs();
+                assert_ne!(cached, at_start, "{name} N={n}: commits rewrite the cache");
+                p.refill_cache();
+                for (c, (a, b)) in cached.iter().zip(&p.cached_pairs()).enumerate() {
+                    let stale = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                    assert_eq!(stale, 0, "{name} N={n} copy {c}: {stale} stale entries");
+                }
+            }
+        }
+    }
+
+    /// Invariant: the cache changes no outcome. With and without it, the
+    /// same seed gives the same trajectory bit for bit, on either table.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn pair_cache_same_trajectory_as_lookups() {
+        let Some(gpu) = gpu() else { return };
+        let limits = gpu.device.limits();
+        let start = [spaced_frame(40, 30.0, 6.0, 7)];
+        for (name, energy) in cache_tables() {
+            let run = |pair_cache| {
+                let mut p = build_with(&gpu, &energy, &start, 4, 3, &limits, (false, pair_cache));
+                assert_eq!(p.layout.pair_cache_bytes > 0, pair_cache, "{name}");
+                p.advance(60);
+                p.now()
+            };
+            let cached = run(true);
+            assert!(
+                cached.iter().map(|f| f.accepted).sum::<u64>() > 100,
+                "{name}"
+            );
+            assert_eq!(bits(&cached), bits(&run(false)), "{name}");
+        }
+    }
+
+    /// A copy's cache stays its own: copies started from different frames
+    /// keep different caches, each matching a single-copy run of its frame.
+    #[test]
+    #[ignore = "needs a GPU adapter: run in release with --ignored"]
+    fn pair_cache_is_per_copy() {
+        let Some(gpu) = gpu() else { return };
+        let limits = gpu.device.limits();
+        let energy = walled_table();
+        let starts = [
+            spaced_frame(20, 25.0, 6.0, 1),
+            spaced_frame(20, 25.0, 6.0, 2),
+        ];
+        let both = build_with(&gpu, &energy, &starts, 2, 0, &limits, (false, true));
+        let caches = both.cached_pairs();
+        assert_ne!(caches[0], caches[1]);
+        for (c, start) in starts.iter().enumerate() {
+            let one = build_with(
+                &gpu,
+                &energy,
+                std::slice::from_ref(start),
+                1,
+                0,
+                &limits,
+                (false, true),
+            );
+            assert_eq!(one.cached_pairs()[0], caches[c], "copy {c}");
+        }
     }
 
     /// With N > LANES (lanes stride over j), each move still matches the CPU.

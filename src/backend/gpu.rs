@@ -22,28 +22,35 @@ use bytemuck::{Pod, Zeroable};
 use faunus::interatomic::gpu::{GpuGridType, GpuSplineData, InverseRsq, PowerLaw2};
 use faunus::interatomic::twobody::GridType;
 
-/// GPU-compatible pose parameters.
-/// Note: WGSL struct alignment requires vec4 to be 16-byte aligned,
-/// so we add padding after omega.
+/// `PoseParams` in common.wgsl: B lands at q_b·p + separation. WGSL aligns
+/// vec4 to 16 bytes, hence the padding after r.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GpuPoseParams {
     pub(crate) r: f32,
-    pub(crate) omega: f32,
-    pub(crate) _pad: [f32; 2],     // Padding to align vertex_i to 16 bytes
-    pub(crate) vertex_i: [f32; 4], // vec4<f32>
-    pub(crate) vertex_j: [f32; 4], // vec4<f32>
+    pub(crate) _pad: [f32; 3],
+    /// (x, y, z, w), w scalar.
+    pub(crate) q_b: [f32; 4],
+    /// xyz used; w is padding.
+    pub(crate) separation: [f32; 4],
 }
+
+// The WGSL struct's layout; a mismatch would misread every pose.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<GpuPoseParams>() == 48);
+    assert!(offset_of!(GpuPoseParams, q_b) == 16);
+    assert!(offset_of!(GpuPoseParams, separation) == 32);
+};
 
 impl From<&PoseParams> for GpuPoseParams {
     fn from(p: &PoseParams) -> Self {
-        let v = |v: &crate::Vector3| [v.x as f32, v.y as f32, v.z as f32, 0.0];
+        let q = p.q_b().quaternion();
         Self {
-            r: p.r as f32,
-            omega: p.omega as f32,
-            _pad: [0.0, 0.0],
-            vertex_i: v(&p.vertex_i),
-            vertex_j: v(&p.vertex_j),
+            r: p.r() as f32,
+            _pad: [0.0; 3],
+            q_b: [q.i as f32, q.j as f32, q.k as f32, q.w as f32],
+            separation: pack_bead(p.separation(), 0.0),
         }
     }
 }

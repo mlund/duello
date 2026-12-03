@@ -156,7 +156,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let pose = poses[pose_idx];
-    let tf = pose_transform(pose);
+    let tf = RigidTransform(pose.q_b, pose.separation.xyz);
     var u: f32 = 0.0;
     var in_wall = false;
     var inside = false;

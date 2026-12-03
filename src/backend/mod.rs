@@ -30,19 +30,48 @@ pub use crate::archive::ScanBackend;
 pub use gpu::GpuBackend;
 pub use simd::SimdBackend;
 
-use crate::{structure::Structure, Vector3};
+use crate::{structure::Structure, UnitQuaternion, Vector3};
+use icotable::Twist;
 
-/// Parameters for a single pose in the 6D configurational space.
+/// One rigid pose of B relative to A, which sits at the origin unrotated.
+///
+/// Only [`PoseParams::new`] builds one, from table coordinates through the
+/// table's [`Twist`], so no backend owns a pose convention: each just applies
+/// [`PoseParams::place`].
 #[derive(Clone, Copy, Debug)]
 pub struct PoseParams {
-    /// Mass center separation distance
-    pub r: f64,
-    /// Dihedral angle around the separation axis
-    pub omega: f64,
-    /// Direction vector for molecule A (will be normalized)
-    pub vertex_i: Vector3,
-    /// Direction vector for molecule B (will be normalized)
-    pub vertex_j: Vector3,
+    q_b: UnitQuaternion,
+    separation: Vector3,
+}
+
+impl PoseParams {
+    /// B's pose at table coordinates (r, ω, `dir_a`, `dir_b`) in `twist`.
+    /// Directions need not be normalized.
+    pub fn new(twist: Twist, r: f64, omega: f64, dir_a: &Vector3, dir_b: &Vector3) -> Self {
+        let (q_a, q_b, separation) = twist.orient(r, omega, dir_a, dir_b);
+        debug_assert!(q_a.angle() < 1e-12, "backends assume A stays unrotated");
+        Self { q_b, separation }
+    }
+
+    /// Mass-center separation, |separation|.
+    pub fn r(&self) -> f64 {
+        self.separation.norm()
+    }
+
+    /// B's orientation.
+    pub const fn q_b(&self) -> &UnitQuaternion {
+        &self.q_b
+    }
+
+    /// B's center minus A's.
+    pub const fn separation(&self) -> &Vector3 {
+        &self.separation
+    }
+
+    /// Where B's body-frame point `p` lands: q_b·p + separation.
+    pub fn place(&self, p: &Vector3) -> Vector3 {
+        self.q_b.transform_vector(p) + self.separation
+    }
 }
 
 /// Backend trait for computing pairwise energies between molecular poses.
@@ -95,11 +124,8 @@ pub trait AsyncEnergyBackend: EnergyBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::simd::orient_position_f32;
     use super::test_support::{along_x, soft_ion_pair, TestPair};
     use super::*;
-    use crate::icoscan::orient_structures;
-    use crate::structure::Structure;
 
     /// Every backend on `pair`.
     fn backends(pair: TestPair) -> Vec<(&'static str, Box<dyn EnergyBackend>)> {
@@ -162,87 +188,65 @@ mod tests {
         }
     }
 
-    /// Verify that the f32/glam orientation (SIMD) agrees with the f64/nalgebra
-    /// orientation (CPU) to within f32 precision. Both paths must produce the
-    /// same rotation sequence to keep energy results consistent across backends.
+    /// Poses that differ between the twists, so a backend that kept its own
+    /// convention would land B elsewhere.
+    fn twist_poses(twist: Twist) -> Vec<PoseParams> {
+        super::test_support::pose_coords()
+            .map(|(r, omega, a, b)| PoseParams::new(twist, r, omega, &a, &b))
+            .collect()
+    }
+
+    // Invariant D1/D5: every backend places B at q_b·p + separation, whatever
+    // the twist, so CPU, SIMD and GPU agree pose by pose.
     #[test]
-    fn test_simd_cpu_orientation_agreement() {
-        let positions = vec![
-            Vector3::new(1.0, 0.0, 0.0),
-            Vector3::new(0.0, 2.0, 0.0),
-            Vector3::new(0.0, 0.0, 3.0),
-            Vector3::new(1.0, 1.0, 1.0),
-        ];
-        let ref_b = Structure {
-            pos: positions,
-            masses: vec![1.0; 4],
-            charges: vec![0.0; 4],
-            radii: vec![1.0; 4],
-            atom_ids: vec![0; 4],
-        };
-        let ref_a = Structure {
-            pos: vec![Vector3::zeros()],
-            masses: vec![1.0],
-            charges: vec![0.0],
-            radii: vec![1.0],
-            atom_ids: vec![0],
-        };
-
-        // Test several representative poses
-        let poses = [
-            PoseParams {
-                r: 10.0,
-                omega: 0.5,
-                vertex_i: Vector3::new(1.0, 0.0, 0.0),
-                vertex_j: Vector3::new(0.0, 1.0, 0.0),
-            },
-            PoseParams {
-                r: 25.0,
-                omega: 2.1,
-                vertex_i: Vector3::new(0.3, 0.7, 0.5),
-                vertex_j: Vector3::new(-0.5, 0.2, 0.8),
-            },
-            PoseParams {
-                r: 5.0,
-                omega: 0.0,
-                vertex_i: Vector3::new(0.0, 0.0, 1.0),
-                vertex_j: Vector3::new(0.0, 0.0, -1.0),
-            },
-        ];
-
-        for pose in &poses {
-            let (_, oriented_b) = orient_structures(
-                pose.r,
-                pose.omega,
-                &pose.vertex_i,
-                &pose.vertex_j,
-                &ref_a,
-                &ref_b,
-            );
-
-            for (i, ref_pos) in ref_b.pos.iter().enumerate() {
-                let glam_pos =
-                    glam::Vec3::new(ref_pos.x as f32, ref_pos.y as f32, ref_pos.z as f32);
-                let simd_result = orient_position_f32(glam_pos, pose);
-                let cpu_result = &oriented_b.pos[i];
-
-                let tol = 1e-3; // f32 precision with accumulated rotation error
-                assert!(
-                    (simd_result.x as f64 - cpu_result.x).abs() < tol
-                        && (simd_result.y as f64 - cpu_result.y).abs() < tol
-                        && (simd_result.z as f64 - cpu_result.z).abs() < tol,
-                    "Orientation mismatch at atom {i} for pose r={}, omega={}: \
-                     SIMD=({:.4}, {:.4}, {:.4}), CPU=({:.6}, {:.6}, {:.6})",
-                    pose.r,
-                    pose.omega,
-                    simd_result.x,
-                    simd_result.y,
-                    simd_result.z,
-                    cpu_result.x,
-                    cpu_result.y,
-                    cpu_result.z,
+    fn backends_place_b_at_q_b_and_separation() {
+        use super::test_support::{assert_matches_exact, lysozyme};
+        for twist in [Twist::Legacy, Twist::HalfTurn] {
+            let poses = twist_poses(twist);
+            let pair = lysozyme();
+            // CPU: the pair sum over B placed straight from icotable's orient.
+            let placed: Vec<f64> = poses.iter().map(|p| pair.exact_placed(p)).collect();
+            let backends = backends(pair);
+            let (_, reference) = backends.last().expect("reference backend");
+            for (pose, &u) in poses.iter().zip(&placed) {
+                assert_eq!(
+                    reference.compute_energy(pose),
+                    u,
+                    "{twist:?} r={}",
+                    pose.r()
                 );
             }
+            // SIMD's f32 placement agrees with `place`.
+            for pose in &poses {
+                for p in &reference.ref_b().pos {
+                    let want = pose.place(p);
+                    let got = simd::place_f32(&simd::GlamPose::from(pose), glam_vec(p));
+                    let err = (got.as_dvec3() - glam::DVec3::new(want.x, want.y, want.z)).length();
+                    assert!(err < 1e-3, "{twist:?} r={}: SIMD off by {err} Å", pose.r());
+                }
+            }
+            // SIMD and GPU energies match the CPU's.
+            let exact = lysozyme().into_exact(reference.ref_a().clone(), reference.ref_b().clone());
+            for (label, backend) in &backends {
+                let got = backend.compute_energies(&poses);
+                assert_matches_exact(&format!("{label} {twist:?}"), &poses, &got, &exact);
+            }
+        }
+    }
+
+    fn glam_vec(p: &Vector3) -> glam::Vec3 {
+        glam::Vec3::new(p.x as f32, p.y as f32, p.z as f32)
+    }
+
+    #[test]
+    fn pose_params_new_follows_twist_orient() {
+        let (a, b) = (Vector3::new(0.3, 0.7, 0.5), Vector3::new(-0.5, 0.2, 0.8));
+        for twist in [Twist::Legacy, Twist::HalfTurn] {
+            let pose = PoseParams::new(twist, 12.0, 2.1, &a, &b);
+            let (_, q_b, sep) = twist.orient(12.0, 2.1, &a, &b);
+            assert_eq!(*pose.separation(), sep);
+            assert_eq!(*pose.q_b(), q_b);
+            assert!((pose.r() - 12.0).abs() < 1e-12);
         }
     }
 }
