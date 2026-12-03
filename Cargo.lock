@@ -2672,7 +2672,7 @@ dependencies = [
 [[package]]
 name = "pripps"
 version = "0.1.0"
-source = "git+https://github.com/mlund/pripps.git#2b3d7a9dedcd8f13f029f5d2a130f00e95864336"
+source = "git+https://github.com/mlund/pripps.git#bc985c64c0f8be1afe7e8cd44effe395c9d93f7f"
 dependencies = [
  "bytemuck",
  "futures-channel",
