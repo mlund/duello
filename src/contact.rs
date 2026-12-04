@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Cosolute contact term: a free energy −ε·C₃·A per pose, where A is the
+//! inter-body contact area between selected beads, ε a transfer free energy
+//! per area and C₃ the cosolute molarity.
+//!
+//! A depends only on geometry, so it is tabulated once on the scan table's own
+//! layout and scaled later; the energies must be summed per pose before any
+//! Boltzmann average, which a shared layout makes possible.
+//!
+//! Poses more than [`ContactSettings::skip_above`] kT above zero carry no
+//! Boltzmann weight, so they get no tessellation: a contact term of a few kT
+//! can't revive them, and a larger one is warned about.
+
+use crate::archive::ScanArchive;
+use crate::backend::PoseParams;
+use crate::report::PmfPoint;
+use crate::structure::Structure;
+use crate::{Sample, Table6DAdaptive, Vector3, VirialCoeff};
+use anyhow::{Context, Result};
+use faunus::topology::AtomKind;
+use faunus::Selection;
+use icotable::adaptive::SlabResolution;
+use icotable::companion::{CompanionPass, CompanionSpec};
+use icotable::lookup::Lookup6D;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::ops::ControlFlow;
+use voronota_ltr::{compute_contacts_only, Ball};
+
+/// Which beads carry the contact term and how their surface is probed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContactSettings {
+    /// Kind-only selection, e.g. `hydrophobic` or `atomtype LEU ILE`.
+    pub selection: String,
+    /// Probe radius (Å) added to every bead radius.
+    #[serde(rename = "probe_radius/Å", alias = "probe_radius")]
+    pub probe_radius: f64,
+    /// Finest icosphere subdivision the areas are evaluated on; finer scan
+    /// meshes interpolate from it. Each step up costs about 16× more.
+    pub max_ndiv: usize,
+    /// Poses whose scan energy exceeds this (kT) get no contact area.
+    #[serde(rename = "skip_above/kT", alias = "skip_above")]
+    pub skip_above: f64,
+}
+
+impl Default for ContactSettings {
+    fn default() -> Self {
+        Self {
+            selection: "hydrophobic".into(),
+            probe_radius: 1.4,
+            max_ndiv: 2,
+            skip_above: 20.0,
+        }
+    }
+}
+
+/// Contact-pass progress: slabs tabulated so far, of all. Returning `Break`
+/// cancels the pass.
+pub type OnContactProgress<'a> = Option<&'a dyn Fn(usize, usize) -> ControlFlow<()>>;
+
+/// Contact area between two rigid bodies at any pose.
+#[derive(Clone, Debug)]
+pub struct ContactSurface {
+    ref_a: Structure,
+    ref_b: Structure,
+    /// Per bead, A then B; unselected beads still trim their neighbours' faces.
+    selected: Vec<bool>,
+    probe_radius: f64,
+    /// 2·(largest bead radius + probe): no bead farther than this from the
+    /// other body can touch it or trim one of its contact faces.
+    reach: f64,
+}
+
+impl ContactSurface {
+    /// # Errors
+    /// If the selection does not parse, needs more than the atom kind, or
+    /// picks no bead of one body; or the probe radius or `skip_above` is not
+    /// positive.
+    pub fn new(
+        ref_a: &Structure,
+        ref_b: &Structure,
+        kinds: &[AtomKind],
+        settings: &ContactSettings,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            settings.probe_radius.is_finite() && settings.probe_radius > 0.0,
+            "contact probe radius must be positive"
+        );
+        anyhow::ensure!(
+            settings.skip_above > 0.0,
+            "contact skip threshold must be positive"
+        );
+        let selection = || format!("contact selection '{}'", settings.selection);
+        let selected = Selection::parse(&settings.selection)
+            .and_then(|s| s.kind_mask(kinds))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .with_context(selection)?;
+        // Else every area is zero and ε changes nothing, without a word.
+        for (n, body) in [ref_a, ref_b].iter().enumerate() {
+            let picked = body.atom_ids.iter().any(|&kind| selected[kind]);
+            anyhow::ensure!(
+                picked,
+                "{} picks no bead of molecule {}",
+                selection(),
+                n + 1
+            );
+        }
+        let max_radius = ref_a
+            .radii
+            .iter()
+            .chain(&ref_b.radii)
+            .copied()
+            .fold(0.0, f64::max);
+        Ok(Self {
+            selected: ref_a
+                .atom_ids
+                .iter()
+                .chain(&ref_b.atom_ids)
+                .map(|&kind| selected[kind])
+                .collect(),
+            ref_a: ref_a.clone(),
+            ref_b: ref_b.clone(),
+            probe_radius: settings.probe_radius,
+            reach: 2.0 * (max_radius + settings.probe_radius),
+        })
+    }
+
+    /// Beyond this mass-centre separation (Å) no two beads can touch, so the
+    /// area is exactly zero.
+    pub fn r_cutoff(&self) -> f64 {
+        self.ref_a.radius() + self.ref_b.radius() + self.reach
+    }
+
+    /// Contact area (Å²) between selected beads of A and B at `pose`.
+    pub fn area(&self, pose: &PoseParams) -> f64 {
+        if pose.r() > self.r_cutoff() {
+            return 0.0;
+        }
+        let separation = *pose.separation();
+        // Beads beyond the other body's bounding sphere plus `reach` change no
+        // inter-body face, so leaving them out is exact and shrinks the
+        // tessellation at all but the closest separations.
+        let (near_a, near_b) = (
+            self.ref_b.radius() + self.reach,
+            self.ref_a.radius() + self.reach,
+        );
+        let n_a = self.ref_a.pos.len();
+        let mut balls = Vec::new();
+        let mut groups = Vec::new();
+        let mut bead = Vec::new();
+        let placed_b = self.ref_b.pos.iter().map(|p| pose.place(p));
+        let beads = self.ref_a.pos.iter().copied().chain(placed_b);
+        for (i, (p, &radius)) in beads
+            .zip(self.ref_a.radii.iter().chain(&self.ref_b.radii))
+            .enumerate()
+        {
+            let (near, group) = if i < n_a {
+                ((p - separation).norm() <= near_a, 0)
+            } else {
+                (p.norm() <= near_b, 1)
+            };
+            if near {
+                balls.push(Ball::new(p.x, p.y, p.z, radius));
+                groups.push(group);
+                bead.push(i);
+            }
+        }
+        let area: f64 = compute_contacts_only(&balls, self.probe_radius, None, Some(&groups))
+            .iter()
+            .filter(|c| self.selected[bead[c.id_a]] && self.selected[bead[c.id_b]])
+            .map(|c| c.area)
+            .sum();
+        debug_assert!(area.is_finite() && area >= 0.0, "contact area {area}");
+        area
+    }
+}
+
+/// A cosolute's contact free energy, −ε·C₃ per Å² of contact area.
+///
+/// Off by default (ε = 0), which leaves every result as if no contact table
+/// existed. C₃ defaults to 1 M, so setting ε alone turns the term on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "CosoluteFields", into = "CosoluteFields")]
+pub struct CosoluteContact {
+    epsilon: f64,
+    molarity: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CosoluteFields {
+    #[serde(rename = "epsilon/kJ·mol⁻¹·Å⁻²·M⁻¹", alias = "ε/kJ·mol⁻¹·Å⁻²·M⁻¹")]
+    epsilon: f64,
+    #[serde(rename = "molarity/M", default = "one_molar")]
+    molarity: f64,
+}
+
+fn one_molar() -> f64 {
+    CosoluteContact::default().molarity
+}
+
+impl TryFrom<CosoluteFields> for CosoluteContact {
+    type Error = anyhow::Error;
+    fn try_from(f: CosoluteFields) -> Result<Self> {
+        Self::new(f.epsilon, f.molarity)
+    }
+}
+
+impl From<CosoluteContact> for CosoluteFields {
+    fn from(c: CosoluteContact) -> Self {
+        Self {
+            epsilon: c.epsilon,
+            molarity: c.molarity,
+        }
+    }
+}
+
+impl Default for CosoluteContact {
+    fn default() -> Self {
+        Self {
+            epsilon: 0.0,
+            molarity: 1.0,
+        }
+    }
+}
+
+impl CosoluteContact {
+    /// `epsilon`: transfer free energy per area and molarity (kJ·mol⁻¹·Å⁻²·M⁻¹);
+    /// `molarity`: cosolute concentration C₃ (M).
+    ///
+    /// # Errors
+    /// If ε is not finite or C₃ is negative or not finite.
+    pub fn new(epsilon: f64, molarity: f64) -> Result<Self> {
+        anyhow::ensure!(epsilon.is_finite(), "ε must be finite");
+        anyhow::ensure!(
+            molarity.is_finite() && molarity >= 0.0,
+            "cosolute molarity must be finite and non-negative"
+        );
+        Ok(Self { epsilon, molarity })
+    }
+
+    pub const fn epsilon(&self) -> f64 {
+        self.epsilon
+    }
+
+    pub const fn molarity(&self) -> f64 {
+        self.molarity
+    }
+
+    /// Energy per contact area (kJ·mol⁻¹·Å⁻²). Negative for ε > 0: burying
+    /// surface removes its cosolute cost, so an excluded cosolute attracts.
+    pub fn energy_per_area(&self) -> f64 {
+        -self.epsilon * self.molarity
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.energy_per_area() != 0.0
+    }
+}
+
+impl std::fmt::Display for CosoluteContact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (epsilon, molarity) = (self.epsilon, self.molarity);
+        write!(f, "ε = {epsilon} kJ·mol⁻¹·Å⁻²·M⁻¹, C₃ = {molarity} M")
+    }
+}
+
+/// Contact areas (Å²) tabulated on a scan table's own layout, up to the
+/// distance where bodies can no longer touch.
+#[derive(Clone, Debug)]
+pub struct ContactTable {
+    settings: ContactSettings,
+    areas: Table6DAdaptive<f32>,
+    /// Separation (Å) beyond which no two beads can touch.
+    reach: f64,
+    /// Largest tabulated area (Å²), to bound the contact energy.
+    max_area: f64,
+}
+
+/// Poses per [`ContactPass::step`]: a fraction of a second even unthreaded.
+const POSES_PER_STEP: usize = 64;
+
+/// The second scan pass, a few poses at a time, so a caller can stay
+/// responsive. It owns its geometry; [`ScanArchive::finish_contact`] takes
+/// it back. Dropping it cancels.
+pub struct ContactPass {
+    area: Box<dyn Fn(PoseParams) -> f64 + Send + Sync>,
+    settings: ContactSettings,
+    reach: f64,
+    twist: icotable::Twist,
+    pass: CompanionPass,
+    /// Areas of the current slab so far.
+    slab: Vec<f64>,
+}
+
+impl ContactPass {
+    /// One tessellation per pose of `base` below `skip_above` and within
+    /// reach, on the coarser of each slab's mesh and `max_ndiv`.
+    fn new(
+        base: &Table6DAdaptive<f32>,
+        surface: ContactSurface,
+        settings: ContactSettings,
+        temperature: f64,
+    ) -> Self {
+        let reach = surface.r_cutoff();
+        let n_r = ((reach - base.rmin) / base.dr).floor().max(0.0) as usize + 1;
+        let spec = CompanionSpec {
+            n_r,
+            max_n_div: settings.max_ndiv,
+            max_energy: settings.skip_above * crate::thermal_energy(temperature),
+        };
+        let area = move |pose: PoseParams| surface.area(&pose);
+        Self::with_area(base, spec, reach, settings, area)
+    }
+
+    /// `area` evaluated on `base`'s poses as `spec` asks; `reach` is where it
+    /// vanishes.
+    pub(crate) fn with_area(
+        base: &Table6DAdaptive<f32>,
+        spec: CompanionSpec,
+        reach: f64,
+        settings: ContactSettings,
+        area: impl Fn(PoseParams) -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            area: Box::new(area),
+            settings,
+            reach,
+            twist: base.twist(),
+            pass: base.companion_pass(spec),
+            slab: Vec::new(),
+        }
+    }
+
+    /// Tabulates the next few poses; false once none is left.
+    ///
+    /// # Errors
+    /// Never for a pass made here; a mismatched answer would be a bug.
+    pub fn step(&mut self) -> Result<bool> {
+        let Some(req) = self.pass.next() else {
+            return Ok(false);
+        };
+        let start = self.slab.len();
+        let pairs = &req.pairs[start..req.pairs.len().min(start + POSES_PER_STEP)];
+        let (twist, r, omega, area) = (self.twist, req.r, req.omega, &self.area);
+        let dir = |v: usize| Vector3::from(req.vertices[v]);
+        let values = crate::par_map(pairs.to_vec(), |[i, j]| {
+            area(PoseParams::new(twist, r, omega, &dir(i), &dir(j)))
+        });
+        self.slab.extend(values);
+        if self.slab.len() == req.pairs.len() {
+            self.pass.submit(&self.slab)?;
+            self.slab.clear();
+        }
+        Ok(true)
+    }
+
+    /// Poses tabulated so far, and in all.
+    pub fn progress(&self) -> (usize, usize) {
+        let (done, total) = self.pass.progress();
+        (done + self.slab.len(), total)
+    }
+
+    /// Steps to the end, reporting each step.
+    ///
+    /// # Errors
+    /// If `on_progress` cancels.
+    fn run(&mut self, on_progress: OnContactProgress) -> Result<()> {
+        while self.step()? {
+            if let Some(report) = on_progress {
+                let (done, total) = self.progress();
+                anyhow::ensure!(report(done, total).is_continue(), "contact pass cancelled");
+            }
+        }
+        Ok(())
+    }
+
+    /// The finished table, on `base`, the table the pass came from.
+    fn finish(self, base: &Table6DAdaptive<f32>) -> Result<ContactTable> {
+        let areas = self.pass.finish(base)?;
+        Ok(ContactTable::new(self.settings, areas, self.reach))
+    }
+}
+
+impl ContactTable {
+    fn new(settings: ContactSettings, areas: Table6DAdaptive<f32>, reach: f64) -> Self {
+        let max_area = areas.data.iter().copied().fold(0.0, f32::max).into();
+        Self {
+            settings,
+            areas,
+            reach,
+            max_area,
+        }
+    }
+
+    /// `area` on `base`'s poses as `spec` asks, in one go.
+    #[cfg(test)]
+    pub(crate) fn tabulate(
+        base: &Table6DAdaptive<f32>,
+        spec: CompanionSpec,
+        reach: f64,
+        settings: ContactSettings,
+        on_progress: OnContactProgress,
+        area: impl Fn(PoseParams) -> f64 + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut pass = ContactPass::with_area(base, spec, reach, settings, area);
+        pass.run(on_progress)?;
+        pass.finish(base)
+    }
+
+    /// Inverse of [`areas_bytes`](Self::areas_bytes), checked against the
+    /// table it must have been tabulated on.
+    ///
+    /// # Errors
+    /// If the bytes are corrupt or the layout differs from `base`'s.
+    pub fn restore(
+        settings: ContactSettings,
+        reach: f64,
+        bytes: &[u8],
+        base: &Table6DAdaptive<f32>,
+    ) -> Result<Self> {
+        anyhow::ensure!(reach.is_finite() && reach >= 0.0, "invalid contact reach");
+        let areas = Table6DAdaptive::from_bytes(bytes)?;
+        base.check_companion(&areas).context("contact table")?;
+        Ok(Self::new(settings, areas, reach))
+    }
+
+    /// Separation (Å) beyond which no two beads can touch.
+    pub fn reach(&self) -> f64 {
+        self.reach
+    }
+
+    /// Gzipped bincode of the area table.
+    ///
+    /// # Errors
+    /// If serialization fails.
+    pub fn areas_bytes(&self) -> Result<Vec<u8>> {
+        self.areas.to_bytes()
+    }
+
+    pub fn settings(&self) -> &ContactSettings {
+        &self.settings
+    }
+
+    /// `base` with the cosolute's contact energy added per pose. Scalar slabs
+    /// take the Boltzmann average at `temperature` (K), as the contact area
+    /// within one need not be as flat as the energy.
+    ///
+    /// # Errors
+    /// If this table was not tabulated on `base`.
+    pub fn merged(
+        &self,
+        base: &Table6DAdaptive<f32>,
+        cosolute: CosoluteContact,
+        temperature: f64,
+    ) -> Result<Table6DAdaptive<f32>> {
+        let beta = 1.0 / crate::thermal_energy(temperature);
+        base.add_scaled(&self.areas, cosolute.energy_per_area() as f32, beta)
+    }
+}
+
+impl ScanArchive {
+    /// The second scan pass in one go: tabulate contact areas on this
+    /// scan's table.
+    ///
+    /// # Errors
+    /// If the settings are invalid for these bodies' atom kinds, or
+    /// `on_progress` cancels the pass.
+    pub fn tabulate_contact(
+        &mut self,
+        settings: &ContactSettings,
+        bodies: [&Structure; 2],
+        kinds: &[AtomKind],
+        on_progress: OnContactProgress,
+    ) -> Result<()> {
+        let [a, b] = bodies;
+        let surface = ContactSurface::new(a, b, kinds, settings)?;
+        let mut pass = self.contact_pass(surface, settings.clone());
+        pass.run(on_progress)?;
+        self.finish_contact(pass)
+    }
+
+    /// The second scan pass of `surface`, made with `settings`, to step and
+    /// hand back to [`finish_contact`](Self::finish_contact).
+    pub(crate) fn contact_pass(
+        &self,
+        surface: ContactSurface,
+        settings: ContactSettings,
+    ) -> ContactPass {
+        let temperature = self.settings.temperature;
+        ContactPass::new(&self.table, surface, settings, temperature)
+    }
+
+    /// Keeps a finished `pass` as this scan's contact table.
+    ///
+    /// # Errors
+    /// If `pass` is unfinished or came from another scan.
+    pub(crate) fn finish_contact(&mut self, pass: ContactPass) -> Result<()> {
+        let table = pass.finish(&self.table)?;
+        log::info!("Tabulated contact areas up to R = {:.1} Å", table.reach);
+        self.contact = Some(table);
+        if let Some(warning) = self.contact_warning() {
+            log::warn!("{warning}");
+        }
+        Ok(())
+    }
+
+    /// The scan table with `cosolute`'s contact energy added per pose; the
+    /// table itself when the cosolute is off. Logs the term's caveats.
+    ///
+    /// # Errors
+    /// If the cosolute is on but the scan has no contact table.
+    pub fn table_with(&self, cosolute: CosoluteContact) -> Result<Cow<'_, Table6DAdaptive<f32>>> {
+        let Some(contact) = self.contact_for(cosolute)? else {
+            return Ok(Cow::Borrowed(&self.table));
+        };
+        log::info!("Cosolute contact term: {cosolute}");
+        for warning in self.contact_warnings(cosolute) {
+            log::warn!("{warning}");
+        }
+        let temperature = self.settings.temperature;
+        Ok(Cow::Owned(contact.merged(
+            &self.table,
+            cosolute,
+            temperature,
+        )?))
+    }
+
+    /// The caveats of `cosolute` on this scan: [`contact_warning`](Self::contact_warning)
+    /// and [`cosolute_warning`](Self::cosolute_warning).
+    pub fn contact_warnings(&self, cosolute: CosoluteContact) -> Vec<String> {
+        [self.contact_warning(), self.cosolute_warning(cosolute)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// The contact table an active `cosolute` needs, or `None` when it is off.
+    fn contact_for(&self, cosolute: CosoluteContact) -> Result<Option<&ContactTable>> {
+        if !cosolute.is_active() {
+            return Ok(None);
+        }
+        self.contact
+            .as_ref()
+            .map(Some)
+            .context("a cosolute contact term needs a scan made with --contact")
+    }
+
+    /// Set if bodies can still touch beyond `rmax`, where the tail fit takes
+    /// over without a contact term.
+    fn contact_warning(&self) -> Option<String> {
+        let reach = self.contact.as_ref()?.reach;
+        (reach > self.table.rmax).then(|| {
+            format!(
+                "Contacts can occur out to R = {reach:.1} Å, beyond R_max = {:.1} Å; \
+                 raise R_max to include them in the cosolute term",
+                self.table.rmax
+            )
+        })
+    }
+
+    /// Set if `cosolute` attracts enough to revive poses the contact pass
+    /// skipped as too repulsive, which then miss their contact energy: when
+    /// the largest tabulated area lowers a pose by over half the threshold.
+    fn cosolute_warning(&self, cosolute: CosoluteContact) -> Option<String> {
+        let contact = self.contact.as_ref()?;
+        let kt = crate::thermal_energy(self.settings.temperature);
+        let deepest = -cosolute.energy_per_area() * contact.max_area / kt;
+        let skip = contact.settings.skip_above;
+        (deepest > 0.5 * skip).then(|| {
+            format!(
+                "ε·C₃ lowers contact poses by up to {deepest:.0} kT, but poses above \
+                 {skip:.0} kT got no contact area, so attraction is underestimated; \
+                 rescan with a higher contact skip threshold"
+            )
+        })
+    }
+
+    /// PMF and B₂₂ with `cosolute`'s contact energy included: the stored
+    /// result plus the shift the contact term makes in the tabulated free
+    /// energy, so an inactive cosolute returns the stored result exactly.
+    ///
+    /// # Errors
+    /// If the contact table does not match the scan table, or B₂₂ cannot be
+    /// integrated.
+    pub fn thermodynamics(
+        &self,
+        cosolute: CosoluteContact,
+    ) -> Result<(Vec<PmfPoint>, VirialCoeff)> {
+        let Some(contact) = self.contact_for(cosolute)? else {
+            return Ok((self.points.clone(), self.virial.clone()));
+        };
+        let merged = contact.merged(&self.table, cosolute, self.settings.temperature)?;
+        let temperature = self.settings.temperature;
+        let mut points = self.points.clone();
+        for point in &mut points {
+            let ri = ((f64::from(point.r) - self.table.rmin) / self.table.dr).round() as usize;
+            if ri >= contact.areas.n_r {
+                continue;
+            }
+            let shifted = PmfPoint::new(0.0, &bin_sample(&merged, ri, temperature));
+            let unshifted = PmfPoint::new(0.0, &bin_sample(&self.table, ri, temperature));
+            if let (Some(a), Some(b)) = (shifted, unshifted) {
+                point.free_energy += a.free_energy - b.free_energy;
+                point.mean_energy += a.mean_energy - b.mean_energy;
+                point.energy_variance += a.energy_variance - b.energy_variance;
+            }
+        }
+        let virial = self.virial.with_pmf(&points)?;
+        Ok((points, virial))
+    }
+}
+
+/// Boltzmann sample over one R-bin of a table, solid-angle weighted.
+///
+/// Repulsive slabs are left out: they are identical in any two tables being
+/// compared, so their weight cancels in a difference.
+fn bin_sample(table: &Table6DAdaptive<f32>, ri: usize, temperature: f64) -> Sample {
+    let mut sample = Sample::default();
+    match table.energies_at_r(ri) {
+        Some((energies, level)) => {
+            let (n_v, n_omega) = (level.n_vertices, table.n_omega);
+            for (vi, wi) in level.weights.iter().enumerate() {
+                for (vj, wj) in level.weights.iter().enumerate() {
+                    for oi in 0..n_omega {
+                        let u = energies[(vi * n_v + vj) * n_omega + oi];
+                        if u.is_finite() {
+                            sample += Sample::new(u, temperature, wi * wj);
+                        }
+                    }
+                }
+            }
+        }
+        // Only Scalar and Repulsive slabs here, so each Scalar slab counts once.
+        None => {
+            for res in &table.slab_res[ri * table.n_omega..(ri + 1) * table.n_omega] {
+                if let SlabResolution::Scalar(u) = res {
+                    sample += Sample::new(f64::from(*u), temperature, 1.0);
+                }
+            }
+        }
+    }
+    sample
+}
+
+/// Every pose of the first `n_r` R-bins, on the table's own meshes.
+#[cfg(test)]
+pub(crate) fn every_pose(n_r: usize) -> CompanionSpec {
+    CompanionSpec {
+        n_r,
+        max_n_div: usize::MAX,
+        max_energy: f64::INFINITY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faunus::topology::Topology;
+
+    fn topology() -> Topology {
+        let mut top = Topology::from_str_partial(
+            "atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n  - {name: LYS, mass: 1.0, sigma: 6.0}\n",
+        )
+        .unwrap();
+        top.finalize_atoms().unwrap();
+        top
+    }
+
+    /// One bead each, at the mass centres.
+    fn surface(kind_b: &str, selection: &str) -> Result<ContactSurface> {
+        let top = topology();
+        let bead =
+            |name: &str| Structure::from_xyz_str(&format!("1\n\n{name} 0 0 0\n"), top.atomkinds());
+        let settings = ContactSettings {
+            selection: selection.into(),
+            ..Default::default()
+        };
+        ContactSurface::new(&bead("LEU")?, &bead(kind_b)?, top.atomkinds(), &settings)
+    }
+
+    fn at(r: f64) -> PoseParams {
+        let (a, b) = (Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.6, 0.0, 0.8));
+        PoseParams::new(icotable::Twist::Legacy, r, 0.3, &a, &b)
+    }
+
+    /// Two probe-inflated spheres, R = 3 + 1.4 Å, at d = 6 Å meet on the
+    /// radical-plane disc of radius² 4.4² − 3² = 10.36 Å².
+    #[test]
+    fn two_selected_beads_meet_on_the_radical_disc() {
+        let area = surface("LEU", "hydrophobic").unwrap().area(&at(6.0));
+        assert!((area - 32.546_899).abs() < 1e-3, "{area}");
+    }
+
+    // Hydrophobic picks LEU, not LYS; a body with nothing picked is refused,
+    // else ε would silently change nothing.
+    #[test]
+    fn hydrophobic_default_picks_leu_not_lys() {
+        let refused = surface("LYS", "hydrophobic").unwrap_err();
+        assert!(format!("{refused:#}").contains("molecule 2"), "{refused:#}");
+    }
+
+    /// The cutoff must not drop a touching pair: just inside it the inflated
+    /// spheres still overlap.
+    #[test]
+    fn cutoff_is_conservative() {
+        let s = surface("LEU", "hydrophobic").unwrap();
+        assert!(s.area(&at(s.r_cutoff() - 0.05)) > 0.0);
+        assert_eq!(s.area(&at(s.r_cutoff() + 0.05)), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod thermodynamics_tests {
+    use super::*;
+    use crate::archive::tests::archive;
+
+    /// The fixture archive with area `a` at every pose of its first R-bin.
+    fn with_area(a: f64) -> ScanArchive {
+        let mut archive = archive();
+        let table = ContactTable::tabulate(
+            &archive.table,
+            every_pose(1),
+            0.0,
+            ContactSettings::default(),
+            None,
+            move |_| a,
+        );
+        archive.contact = Some(table.unwrap());
+        archive
+    }
+
+    // Only an attraction that could revive skipped poses (over half the
+    // 20 kT threshold) warns: 0.1·1000 Å² ≈ 40 kT does, 0.4 kT and repulsion
+    // don't.
+    #[test]
+    fn strong_attraction_warns_of_skipped_poses() {
+        let archive = with_area(1000.0);
+        let warns = |eps| archive.cosolute_warning(CosoluteContact::new(eps, 1.0).unwrap());
+        assert!(warns(0.1).is_some_and(|w| w.contains("20 kT")));
+        assert!(warns(0.001).is_none());
+        assert!(warns(-0.1).is_none());
+    }
+
+    // A session may give ε alone; C₃ then is the documented 1 M.
+    #[test]
+    fn molarity_defaults_to_one_molar_in_input() {
+        let c: CosoluteContact =
+            serde_json::from_str(r#"{"epsilon/kJ·mol⁻¹·Å⁻²·M⁻¹": 0.02}"#).unwrap();
+        assert_eq!((c.epsilon(), c.molarity()), (0.02, 1.0));
+    }
+
+    // A cancel from the progress callback ends the pass with an error.
+    #[test]
+    fn cancelled_pass_is_an_error() {
+        let archive = archive();
+        let cancel = |_, _| ControlFlow::Break(());
+        let table = ContactTable::tabulate(
+            &archive.table,
+            every_pose(1),
+            0.0,
+            ContactSettings::default(),
+            Some(&cancel),
+            |_| 1.0,
+        );
+        assert!(table.is_err());
+    }
+
+    // ε·C₃ = 0 returns the stored result, bit for bit.
+    #[test]
+    fn zero_epsilon_is_identity() {
+        let archive = with_area(50.0);
+        let (points, virial) = archive
+            .thermodynamics(CosoluteContact::new(0.0, 1.0).unwrap())
+            .unwrap();
+        assert_eq!(format!("{points:?}"), format!("{:?}", archive.points));
+        assert_eq!(virial.b2(), archive.virial.b2());
+    }
+
+    // A uniform area shifts w by exactly −ε·C₃·A in that bin only.
+    #[test]
+    fn uniform_area_shifts_w_by_minus_eps_c_a() {
+        let archive = with_area(50.0);
+        let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
+        let (points, _) = archive.thermodynamics(cosolute).unwrap();
+        let kt = crate::thermal_energy(298.15);
+        let expected = archive.points[0].free_energy as f64 - 0.02 * 0.5 * 50.0 / kt;
+        assert!(
+            (points[0].free_energy as f64 - expected).abs() < 1e-5,
+            "{points:?}"
+        );
+        assert_eq!(points[1].free_energy, archive.points[1].free_energy);
+    }
+
+    // An excluded cosolute (ε > 0) attracts.
+    #[test]
+    fn positive_epsilon_is_attractive() {
+        let archive = with_area(50.0);
+        let (_, virial) = archive
+            .thermodynamics(CosoluteContact::new(0.02, 0.5).unwrap())
+            .unwrap();
+        assert!(virial.b2() < archive.virial.b2());
+    }
+
+    #[test]
+    fn negative_molarity_is_refused() {
+        assert!(CosoluteContact::new(0.02, -0.1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod scalar_slab_tests {
+    use super::*;
+    use crate::archive::tests::archive;
+    use crate::AdaptiveBuilder;
+
+    /// Base energies `amplitude·(a_x − 2b_y)` kJ/mol: zero makes every slab
+    /// Scalar, a tiny non-zero one keeps them Mesh at the same vertices.
+    fn base(amplitude: f64) -> Table6DAdaptive<f32> {
+        let beta = 1.0 / crate::thermal_energy(298.15);
+        let mut builder =
+            AdaptiveBuilder::new(5.0, 7.0, 1.0, std::f64::consts::TAU / 4.0, 1, 1e-9, beta);
+        for ri in 0..builder.n_r() {
+            let verts = builder.vertex_directions(builder.current_level()).to_vec();
+            let data: Vec<f64> = verts
+                .iter()
+                .flat_map(|a| verts.iter().map(move |b| amplitude * (a[0] - 2.0 * b[1])))
+                .collect();
+            for oi in 0..builder.n_omega() {
+                builder.set_slab(ri, oi, &data);
+            }
+            builder.finish_r_slice(ri);
+        }
+        builder.build()
+    }
+
+    fn shift(table: Table6DAdaptive<f32>) -> f64 {
+        let mut archive = archive();
+        archive.table = table;
+        // Contact only when A faces B along +z: strongly anisotropic, as near contact.
+        let table = ContactTable::tabulate(
+            &archive.table,
+            every_pose(1),
+            0.0,
+            ContactSettings::default(),
+            None,
+            |p| 100.0 * (p.separation().z / p.r()).max(0.0).powi(4),
+        );
+        archive.contact = Some(table.unwrap());
+        let (points, _) = archive
+            .thermodynamics(CosoluteContact::new(0.1, 1.0).unwrap())
+            .unwrap();
+        f64::from(points[0].free_energy - archive.points[0].free_energy)
+    }
+
+    // Energies must combine per pose before the Boltzmann average. Whether the
+    // *base* energy happened to be isotropic enough to store as Scalar must not
+    // change the contact term's shift of w(R).
+    #[test]
+    fn contact_shift_does_not_depend_on_base_slab_classification() {
+        let (scalar, mesh) = (base(0.0), base(1e-4));
+        assert!(matches!(scalar.slab_res[0], SlabResolution::Scalar(_)));
+        assert!(matches!(mesh.slab_res[0], SlabResolution::Mesh { .. }));
+        let (s, m) = (shift(scalar), shift(mesh));
+        assert!(
+            (s - m).abs() < 0.05,
+            "Scalar base: Δw = {s} kT, Mesh base: Δw = {m} kT"
+        );
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use crate::archive::tests::archive;
+    use faunus::topology::Topology;
+
+    // Beyond rmax the tail fit carries no contact term, so a scan whose bodies
+    // can still touch there must say so. Lysozyme: r_cutoff ≈ 61.4 Å, rmax 60 Å.
+    #[test]
+    fn contact_term_is_not_silently_truncated_at_rmax() {
+        let mut top =
+            Topology::from_str_partial("atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n").unwrap();
+        top.finalize_atoms().unwrap();
+        let bead = Structure::from_xyz_str("1\n\nLEU 0 0 0\n", top.atomkinds()).unwrap();
+        let mut scan = archive(); // rmax = 7 Å; single beads touch up to 8.8 Å
+        scan.tabulate_contact(
+            &ContactSettings::default(),
+            [&bead, &bead],
+            top.atomkinds(),
+            None,
+        )
+        .unwrap();
+        let warning = scan.contact_warning();
+        assert!(
+            warning.as_deref().is_some_and(|w| w.contains("8.8")),
+            "{warning:?}"
+        );
+    }
+}

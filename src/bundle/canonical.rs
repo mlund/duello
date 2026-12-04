@@ -4,6 +4,7 @@ use super::zipio::{Entry, Packing, Reader};
 use crate::archive::{
     CgBody, FreeSaltEstimate, ScanArchive, ScanBackend, ScanSettings, Session, StructureFile,
 };
+use crate::contact::{ContactSettings, ContactTable, CosoluteContact};
 use crate::dmc::DynamicRecord;
 use crate::nbody::{RunRecord, RunSpec};
 use crate::report::PmfPoint;
@@ -19,6 +20,7 @@ pub const RUN: &str = "manybody/run.json";
 pub const TRAJECTORY: &str = "manybody/trajectory.traj";
 pub const DYNAMICS: &str = "manybody/dynamics.json";
 pub const DYNAMIC_TRAJECTORY: &str = "manybody/dynamics.traj";
+pub const CONTACT: &str = "twobody/contact.bin.gz";
 
 /// `Session` with each structure's contents moved to its own entry.
 #[derive(Serialize, Deserialize)]
@@ -28,6 +30,8 @@ struct SessionJson {
     scanned: Option<[usize; 2]>,
     estimate: Option<FreeSaltEstimate>,
     run: Option<RunSpec>,
+    #[serde(default)]
+    contact: CosoluteContact,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +57,18 @@ struct ScanJson {
     sigma: f64,
     /// Steric B₂₂ʳᵉᶠ (Å³); needs the structures, so it is stored rather than rebuilt.
     b2_ref: f64,
+    /// Present when `CONTACT` holds a contact-area table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contact: Option<ContactJson>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactJson {
+    settings: ContactSettings,
+    /// Beyond this separation no two beads can touch.
+    #[serde(rename = "reach/Å")]
+    reach: f64,
 }
 
 pub fn session_entries(session: &Session) -> Result<Vec<Entry<'_>>> {
@@ -71,6 +87,7 @@ pub fn session_entries(session: &Session) -> Result<Vec<Entry<'_>>> {
         scanned: session.scanned,
         estimate: session.estimate,
         run: session.run.clone(),
+        contact: session.contact,
     };
     let mut entries = vec![Entry::json(SESSION, &json, "Every tab's inputs")?];
     entries.extend(refs.map(|(s, path)| {
@@ -119,6 +136,7 @@ pub fn read_session(zip: &mut Reader) -> Result<Session> {
         scanned: json.scanned,
         estimate: json.estimate,
         run: json.run,
+        contact: json.contact,
     };
     session.check_consistency()?;
     Ok(session)
@@ -133,8 +151,12 @@ pub fn scan_entries(scan: &ScanArchive) -> Result<Vec<Entry<'static>>> {
         b2: scan.virial.b2(),
         sigma: scan.virial.sigma(),
         b2_ref: scan.virial.reference(),
+        contact: scan.contact.as_ref().map(|c| ContactJson {
+            settings: c.settings().clone(),
+            reach: c.reach(),
+        }),
     };
-    Ok(vec![
+    let mut entries = vec![
         Entry::json(
             SCAN,
             &json,
@@ -153,7 +175,20 @@ pub fn scan_entries(scan: &ScanArchive) -> Result<Vec<Entry<'static>>> {
             "application/yaml",
             "Atom kinds and pair potentials of the scan",
         ),
-    ])
+    ];
+    if let Some(contact) = &scan.contact {
+        entries.push(
+            Entry::new(
+                CONTACT,
+                contact.areas_bytes()?,
+                "application/gzip",
+                "Cosolute contact areas (Å²) per pose on the energy table's layout: \
+                 gzipped bincode, read by icotable",
+            )
+            .packed(Packing::Stored),
+        );
+    }
+    Ok(entries)
 }
 
 pub fn read_scan(zip: &mut Reader) -> Result<ScanArchive> {
@@ -161,8 +196,19 @@ pub fn read_scan(zip: &mut Reader) -> Result<ScanArchive> {
     let virial = VirialCoeff::from_raw_parts(json.b2, json.sigma)
         .with_reference(json.b2_ref)
         .homo_dimer(json.settings.homo_dimer);
+    let table = Table6DAdaptive::from_bytes(&zip.bytes(TABLE)?)?;
+    let contact = match json.contact {
+        Some(c) => Some(ContactTable::restore(
+            c.settings,
+            c.reach,
+            &zip.bytes(CONTACT)?,
+            &table,
+        )?),
+        None => None,
+    };
     let scan = ScanArchive {
-        table: Table6DAdaptive::from_bytes(&zip.bytes(TABLE)?)?,
+        table,
+        contact,
         topology_yaml: zip.text(TOPOLOGY)?,
         settings: json.settings,
         backend: json.backend,

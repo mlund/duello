@@ -29,6 +29,7 @@ fn session() -> Session {
             protein_molarity: 0.002,
         }),
         run: Some(run),
+        contact: crate::contact::CosoluteContact::new(0.01, 0.5).unwrap(),
     }
 }
 
@@ -637,15 +638,15 @@ fn the_diffusion_extract_has_the_documented_columns() {
     assert!(csv.contains("proposal clock"));
 }
 
-/// Format 12 marks homodimer tables written in HalfTurn coordinates.
+/// Format 13 adds the optional contact table to format 12's HalfTurn tables.
 #[test]
-fn new_archive_is_version_12() {
+fn new_archive_is_version_13() {
     let bundle = Bundle {
         scan: Some(archive()),
         ..Default::default()
     };
     let zip = bundle.to_zip(&Extracts::default()).unwrap();
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 12);
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 13);
 }
 
 // Invariant D4: a format-11 homodimer archive, a legacy Exchange table with
@@ -667,4 +668,54 @@ fn format_11_legacy_exchange_archive_reads() {
     assert_same_scan(&restored, &original);
     let pg = restored.table.metadata.unwrap().point_group;
     assert_eq!(pg, icotable::PointGroup::Exchange);
+}
+
+fn with_contact(on: &crate::Table6DAdaptive<f32>) -> ScanArchive {
+    use crate::contact::{every_pose, ContactSettings, ContactTable};
+    let mut scan = archive();
+    let settings = ContactSettings {
+        selection: "atomtype LYS".into(),
+        probe_radius: 2.0,
+        max_ndiv: 1,
+        skip_above: 30.0,
+    };
+    let table = ContactTable::tabulate(on, every_pose(1), 0.0, settings, None, |p| p.r() * 10.0);
+    scan.contact = Some(table.unwrap());
+    scan
+}
+
+// The contact table and its settings survive a save.
+#[test]
+fn contact_archive_round_trips() {
+    use crate::contact::CosoluteContact;
+    let scan = with_contact(&archive().table);
+    let bundle = Bundle {
+        scan: Some(scan.clone()),
+        ..Default::default()
+    };
+    let restored = round_trip(&bundle).scan.unwrap();
+    let contact = restored.contact.as_ref().unwrap();
+    let original = scan.contact.as_ref().unwrap();
+    assert_eq!(contact.settings(), original.settings());
+    assert_eq!(contact.reach(), original.reach());
+    let cosolute = CosoluteContact::new(0.03, 1.0).unwrap();
+    let (a, b) = (
+        restored.thermodynamics(cosolute).unwrap(),
+        scan.thermodynamics(cosolute).unwrap(),
+    );
+    assert_eq!(format!("{:?}", a.0), format!("{:?}", b.0));
+    assert_ne!(format!("{:?}", a.0), format!("{:?}", scan.points));
+}
+
+// A contact table on another layout is refused on load.
+#[test]
+fn contact_layout_mismatch_refused_on_load() {
+    let mut foreign = archive().table;
+    foreign.slab_res[0] = icotable::adaptive::SlabResolution::Repulsive;
+    let bundle = Bundle {
+        scan: Some(with_contact(&foreign)),
+        ..Default::default()
+    };
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    assert!(Bundle::from_zip(&zip).is_err());
 }

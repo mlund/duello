@@ -140,6 +140,8 @@ pub struct ScanArchive {
     pub points: Vec<PmfPoint>,
     pub virial: VirialCoeff,
     pub topology_yaml: String,
+    /// Cosolute contact areas on `table`'s layout, if the scan tabulated them.
+    pub contact: Option<crate::contact::ContactTable>,
 }
 
 /// The web app's inputs, so opening a session restores the user's work;
@@ -157,6 +159,8 @@ pub struct Session {
     pub estimate: Option<FreeSaltEstimate>,
     /// Many-body inputs last used with this scan.
     pub run: Option<RunSpec>,
+    /// Cosolute contact energy the two-body results were last shown with.
+    pub contact: crate::contact::CosoluteContact,
 }
 
 /// A structure file as loaded, e.g. a PDB or mmCIF.
@@ -204,6 +208,7 @@ impl ScanArchive {
             points: pmf.points,
             virial: pmf.virial,
             topology_yaml,
+            contact: None,
         })
     }
 
@@ -399,6 +404,7 @@ pub(crate) mod tests {
             virial: VirialCoeff::from_pmf([(5.0, 1.5), (6.0, -0.25)], None).unwrap(),
             points,
             topology_yaml: "atoms: []".into(),
+            contact: None,
         }
     }
 

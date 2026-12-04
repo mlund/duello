@@ -37,7 +37,8 @@ flate2 = {version = "1.0", default-features = false}
 textplots = { version = "0.8", optional = true }
 rgb = "0.8"
 nu-ansi-term = { version = "0.50", optional = true }
-icotable = { git = "https://github.com/mlund/icotable.git", rev = "2cba994" }
+voronota-ltr = { version = "0.7", default-features = false }
+icotable = { git = "https://github.com/mlund/icotable.git", rev = "7bc3b0c" }
 num-traits = "0.2"
 rand = {version = "0.8", default-features = false}
 rand_pcg = "0.3"

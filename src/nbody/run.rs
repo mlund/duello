@@ -102,6 +102,9 @@ pub struct RunSpec {
     /// Not saved: a runtime choice, not an input.
     #[serde(skip)]
     pub device: Device,
+    /// Cosolute contact energy added to every pair; off by default.
+    #[serde(default)]
+    pub contact: crate::contact::CosoluteContact,
 }
 
 impl RunSpec {
@@ -129,6 +132,7 @@ impl RunSpec {
             max_trajectory_bytes: 256 << 20,
             centres_only: false,
             device: Device::Cpu,
+            contact: Default::default(),
         }
     }
 
@@ -249,7 +253,8 @@ impl NBodyRun {
         scattering: Scattering,
     ) -> Result<Self> {
         check_inputs(archive, &spec)?;
-        let energy = Arc::new(PairEnergy::new(archive.table.clone())?);
+        let table = archive.table_with(spec.contact)?.into_owned();
+        let energy = Arc::new(PairEnergy::new(table)?);
         let l = box_length(spec.n_bodies, spec.molarity);
         // Larger steps add nothing, so a start beyond them is clamped.
         let sampler_spec = SamplerSpec {
@@ -813,6 +818,7 @@ pub(crate) mod tests {
             points: vec![],
             virial: crate::VirialCoeff::from_raw_parts(0.0, 5.0),
             topology_yaml: String::new(),
+            contact: None,
         }
     }
 

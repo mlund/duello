@@ -13,7 +13,9 @@ const FORMAT: &str = "duello-session";
 /// Version 12: homodimer tables are `ExchangeHalfTurn`, ω the HalfTurn
 /// dihedral. The table carries its point group, so 11's legacy `Exchange`
 /// tables read unchanged.
-pub const FORMAT_VERSION: u32 = 12;
+///
+/// Version 13: an optional cosolute contact-area table; older files have none.
+pub const FORMAT_VERSION: u32 = 13;
 
 /// Oldest version still read. Version 9 also recorded a global spline cutoff,
 /// dropped on read: its stored tables were splined and shifted at that cutoff,

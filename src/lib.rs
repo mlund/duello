@@ -12,10 +12,13 @@
 // See the license for the specific language governing permissions and
 // limitations under the license.
 
+#[cfg(test)]
+mod adversarial;
 pub mod allatom;
 pub mod archive;
 pub mod backend;
 pub mod bundle;
+pub mod contact;
 #[cfg(feature = "cli")]
 pub mod diffusion;
 pub mod dmc;
@@ -27,8 +30,6 @@ pub mod nbody;
 pub mod poses;
 pub mod report;
 mod sample;
-#[cfg(test)]
-mod adversarial;
 pub mod solution;
 pub mod steric;
 pub mod structure;

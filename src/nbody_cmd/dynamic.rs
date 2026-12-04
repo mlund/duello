@@ -56,7 +56,7 @@ impl DynamicArgs {
     }
 
     /// The CLI's units (ps, mPa·s) to the facade's (ns, Pa·s).
-    fn spec(&self, seed: u64) -> DynamicSpec {
+    fn spec(&self, seed: u64, contact: duello::contact::CosoluteContact) -> DynamicSpec {
         DynamicSpec {
             copies: self.dynamic_copies,
             burn_in: self.burn_in,
@@ -67,6 +67,7 @@ impl DynamicArgs {
             diffusion: self.diffusion.as_deref().map(|d| [d[0], d[1]]),
             seed,
             record_trajectory: true,
+            contact,
             ..DynamicSpec::default()
         }
     }
@@ -109,12 +110,12 @@ pub fn run(
     session: &Session,
     archive: &ScanArchive,
     run: &mut NBodyRun,
-    seed: u64,
+    (seed, contact): (u64, duello::contact::CosoluteContact),
     output: &Path,
 ) -> Result<()> {
     let equilibrated = equilibrate(run)?;
     check_equilibrated(equilibrated, args.require_equilibrated)?;
-    let spec = args.spec(seed);
+    let spec = args.spec(seed, contact);
     let file = structure(args.structure_flag()?, session);
     let reference = dmc::reference(archive, file.as_ref(), &spec)?;
     log::info!(
