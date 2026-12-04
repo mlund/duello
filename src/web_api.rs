@@ -58,16 +58,16 @@ pub struct WebScan {
 }
 
 impl WebScan {
-    /// Tabulates a few more contact poses: poses done and in all, or None
-    /// once there are none left.
+    /// Tabulates more contact poses: poses done and in all, or None once
+    /// there are none left. Awaiting a GPU step yields to the browser.
     ///
     /// # Errors
-    /// Never for a pass made here.
-    pub fn step(&mut self) -> anyhow::Result<Option<(usize, usize)>> {
+    /// If the GPU fails.
+    pub async fn step(&mut self) -> anyhow::Result<Option<(usize, usize)>> {
         let Some(pass) = &mut self.contact else {
             return Ok(None);
         };
-        Ok(pass.step()?.then(|| pass.progress()))
+        Ok(pass.step().await?.then(|| pass.progress()))
     }
 
     /// The archive, with the contact table once [`step`](Self::step) is done.
@@ -186,7 +186,7 @@ fn build_scan_params(prep: &PreparedScan) -> ScanParams {
     }
 }
 
-fn build_result(
+async fn build_result(
     prep: &PreparedScan,
     params: &ScanParams,
     scan: ScanResult,
@@ -202,8 +202,10 @@ fn build_result(
         system.topology.atomkinds(),
         topology_yaml.unwrap_or_default(),
     )?;
-    let contact =
-        (prep.contact.clone()).map(|(surface, settings)| archive.contact_pass(surface, settings));
+    let contact = match prep.contact.clone() {
+        Some((surface, settings)) => Some(archive.contact_pass(surface, settings).await),
+        None => None,
+    };
     Ok(WebScan { archive, contact })
 }
 
@@ -236,7 +238,7 @@ async fn scan_async(
     let scan_params = build_scan_params(prep);
     log::info!("Running 6D scan (async)...");
     let scan_result = compute_scan_async(&scan_params, backend, progress).await?;
-    build_result(prep, &scan_params, scan_result)
+    build_result(prep, &scan_params, scan_result).await
 }
 
 /// Run the complete scan pipeline from PDB bytes to PMF results.
@@ -264,7 +266,7 @@ pub(crate) mod tests {
     ) -> anyhow::Result<WebScan> {
         let scan_params = build_scan_params(prep);
         let scan_result = compute_scan(&scan_params, backend, progress)?;
-        build_result(prep, &scan_params, scan_result)
+        pollster::block_on(build_result(prep, &scan_params, scan_result))
     }
 
     /// One chain A; see [`pdb_chains`].
@@ -382,7 +384,7 @@ pub(crate) mod tests {
             crate::backend::cpu::CpuBackend::new(energy.ref_a, energy.ref_b, energy.pair_matrix);
         let mut scan = scan_sync(&prep, &backend, None).unwrap();
         let mut last = None;
-        while let Some(progress) = scan.step().unwrap() {
+        while let Some(progress) = pollster::block_on(scan.step()).unwrap() {
             last = Some(progress);
         }
         assert!(last.is_some_and(|(done, total)| done == total), "{last:?}");

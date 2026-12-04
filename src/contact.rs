@@ -13,6 +13,7 @@
 //! can't revive them, and a larger one is warned about.
 
 use crate::archive::ScanArchive;
+use crate::backend::gpu_context::{GpuContext, Limits};
 use crate::backend::PoseParams;
 use crate::report::PmfPoint;
 use crate::structure::Structure;
@@ -26,7 +27,7 @@ use icotable::lookup::Lookup6D;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use voronota_ltr::{compute_contacts_only, Ball};
+use voronota_ltr::{Ball, GpuTwoBody, RigidPose, TwoBody};
 
 /// Which beads carry the contact term and how their surface is probed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,14 +64,11 @@ pub type OnContactProgress<'a> = Option<&'a dyn Fn(usize, usize) -> ControlFlow<
 /// Contact area between two rigid bodies at any pose.
 #[derive(Clone, Debug)]
 pub struct ContactSurface {
-    ref_a: Structure,
-    ref_b: Structure,
-    /// Per bead, A then B; unselected beads still trim their neighbours' faces.
-    selected: Vec<bool>,
-    probe_radius: f64,
-    /// 2·(largest bead radius + probe): no bead farther than this from the
-    /// other body can touch it or trim one of its contact faces.
-    reach: f64,
+    /// A and B probe-inflated, with which beads count; unselected beads still
+    /// trim their neighbours' faces.
+    body: TwoBody,
+    /// Beyond this mass-centre separation (Å) no two beads can touch.
+    r_cutoff: f64,
 }
 
 impl ContactSurface {
@@ -107,73 +105,104 @@ impl ContactSurface {
                 n + 1
             );
         }
+        let balls = |s: &Structure| -> Vec<Ball> {
+            s.pos
+                .iter()
+                .zip(&s.radii)
+                .map(|(p, &r)| Ball::new(p.x, p.y, p.z, r))
+                .collect()
+        };
+        let mask =
+            |s: &Structure| -> Vec<bool> { s.atom_ids.iter().map(|&k| selected[k]).collect() };
+        let body = TwoBody::new(
+            &balls(ref_a),
+            &balls(ref_b),
+            &mask(ref_a),
+            &mask(ref_b),
+            settings.probe_radius,
+        )?;
         let max_radius = ref_a
             .radii
             .iter()
             .chain(&ref_b.radii)
             .copied()
             .fold(0.0, f64::max);
+        // 2·(largest bead radius + probe): no bead farther than this from the
+        // other body can touch it.
+        let reach = 2.0 * (max_radius + settings.probe_radius);
         Ok(Self {
-            selected: ref_a
-                .atom_ids
-                .iter()
-                .chain(&ref_b.atom_ids)
-                .map(|&kind| selected[kind])
-                .collect(),
-            ref_a: ref_a.clone(),
-            ref_b: ref_b.clone(),
-            probe_radius: settings.probe_radius,
-            reach: 2.0 * (max_radius + settings.probe_radius),
+            body,
+            r_cutoff: ref_a.radius() + ref_b.radius() + reach,
         })
     }
 
     /// Beyond this mass-centre separation (Å) no two beads can touch, so the
     /// area is exactly zero.
     pub fn r_cutoff(&self) -> f64 {
-        self.ref_a.radius() + self.ref_b.radius() + self.reach
+        self.r_cutoff
     }
 
     /// Contact area (Å²) between selected beads of A and B at `pose`.
     pub fn area(&self, pose: &PoseParams) -> f64 {
-        if pose.r() > self.r_cutoff() {
-            return 0.0;
-        }
-        let separation = *pose.separation();
-        // Beads beyond the other body's bounding sphere plus `reach` change no
-        // inter-body face, so leaving them out is exact and shrinks the
-        // tessellation at all but the closest separations.
-        let (near_a, near_b) = (
-            self.ref_b.radius() + self.reach,
-            self.ref_a.radius() + self.reach,
-        );
-        let n_a = self.ref_a.pos.len();
-        let mut balls = Vec::new();
-        let mut groups = Vec::new();
-        let mut bead = Vec::new();
-        let placed_b = self.ref_b.pos.iter().map(|p| pose.place(p));
-        let beads = self.ref_a.pos.iter().copied().chain(placed_b);
-        for (i, (p, &radius)) in beads
-            .zip(self.ref_a.radii.iter().chain(&self.ref_b.radii))
-            .enumerate()
-        {
-            let (near, group) = if i < n_a {
-                ((p - separation).norm() <= near_a, 0)
-            } else {
-                (p.norm() <= near_b, 1)
-            };
-            if near {
-                balls.push(Ball::new(p.x, p.y, p.z, radius));
-                groups.push(group);
-                bead.push(i);
+        self.body.areas(&[rigid_pose(pose)])[0]
+    }
+}
+
+/// `pose` as voronota-ltr's B-into-A placement: q_b·p + separation.
+fn rigid_pose(pose: &PoseParams) -> RigidPose {
+    let q = pose.q_b().quaternion();
+    let t = pose.separation();
+    // A `PoseParams` holds a unit quaternion and a finite separation.
+    RigidPose::new([q.w, q.i, q.j, q.k], [t.x, t.y, t.z]).expect("valid pose")
+}
+
+/// Where contact areas are computed: the CPU, or a GPU when one exists.
+enum AreaEvaluator {
+    Cpu(TwoBody),
+    Gpu(GpuTwoBody),
+    /// Any function of the pose; lets tests skip tessellation.
+    #[cfg(test)]
+    Fixed(Box<dyn Fn(PoseParams) -> f64 + Send + Sync>),
+}
+
+impl AreaEvaluator {
+    /// The GPU if an adapter exists, else the CPU.
+    async fn new(surface: ContactSurface) -> Self {
+        let gpu = async {
+            let ctx = GpuContext::new_async(Limits::Default).await?;
+            Ok::<_, anyhow::Error>(GpuTwoBody::new(
+                &ctx.device,
+                &ctx.queue,
+                surface.body.clone(),
+            )?)
+        };
+        match gpu.await {
+            Ok(gpu) => Self::Gpu(gpu),
+            Err(e) => {
+                log::info!("Contact areas on the CPU: no usable GPU ({e:#})");
+                Self::Cpu(surface.body)
             }
         }
-        let area: f64 = compute_contacts_only(&balls, self.probe_radius, None, Some(&groups))
-            .iter()
-            .filter(|c| self.selected[bead[c.id_a]] && self.selected[bead[c.id_b]])
-            .map(|c| c.area)
-            .sum();
-        debug_assert!(area.is_finite() && area >= 0.0, "contact area {area}");
-        area
+    }
+
+    /// Poses per [`ContactPass::step`]: a fraction of a second either way.
+    fn poses_per_step(&self) -> usize {
+        match self {
+            Self::Gpu(_) => GPU_POSES_PER_STEP,
+            _ => POSES_PER_STEP,
+        }
+    }
+
+    async fn areas(&self, poses: &[PoseParams]) -> Result<Vec<f64>> {
+        match self {
+            Self::Cpu(body) => Ok(body.areas(&poses.iter().map(rigid_pose).collect::<Vec<_>>())),
+            Self::Gpu(gpu) => {
+                let poses: Vec<RigidPose> = poses.iter().map(rigid_pose).collect();
+                Ok(gpu.areas(&poses).await?)
+            }
+            #[cfg(test)]
+            Self::Fixed(area) => Ok(poses.iter().map(|&p| area(p)).collect()),
+        }
     }
 }
 
@@ -279,14 +308,18 @@ pub struct ContactTable {
     max_area: f64,
 }
 
-/// Poses per [`ContactPass::step`]: a fraction of a second even unthreaded.
+/// Poses per [`ContactPass::step`] on the CPU: a fraction of a second even
+/// unthreaded.
 const POSES_PER_STEP: usize = 64;
+/// Poses per step on a GPU, a fraction of a second for a protein dimer; a
+/// browser regains control between steps.
+const GPU_POSES_PER_STEP: usize = 1 << 14;
 
 /// The second scan pass, a few poses at a time, so a caller can stay
 /// responsive. It owns its geometry; [`ScanArchive::finish_contact`] takes
 /// it back. Dropping it cancels.
 pub struct ContactPass {
-    area: Box<dyn Fn(PoseParams) -> f64 + Send + Sync>,
+    evaluator: AreaEvaluator,
     settings: ContactSettings,
     reach: f64,
     twist: icotable::Twist,
@@ -297,8 +330,9 @@ pub struct ContactPass {
 
 impl ContactPass {
     /// One tessellation per pose of `base` below `skip_above` and within
-    /// reach, on the coarser of each slab's mesh and `max_ndiv`.
-    fn new(
+    /// reach, on the coarser of each slab's mesh and `max_ndiv`; on a GPU
+    /// if there is one.
+    async fn new(
         base: &Table6DAdaptive<f32>,
         surface: ContactSurface,
         settings: ContactSettings,
@@ -311,21 +345,21 @@ impl ContactPass {
             max_n_div: settings.max_ndiv,
             max_energy: settings.skip_above * crate::thermal_energy(temperature),
         };
-        let area = move |pose: PoseParams| surface.area(&pose);
-        Self::with_area(base, spec, reach, settings, area)
+        let evaluator = AreaEvaluator::new(surface).await;
+        Self::with_evaluator(base, spec, reach, settings, evaluator)
     }
 
-    /// `area` evaluated on `base`'s poses as `spec` asks; `reach` is where it
-    /// vanishes.
-    pub(crate) fn with_area(
+    /// `evaluator` run on `base`'s poses as `spec` asks; `reach` is where
+    /// areas vanish.
+    fn with_evaluator(
         base: &Table6DAdaptive<f32>,
         spec: CompanionSpec,
         reach: f64,
         settings: ContactSettings,
-        area: impl Fn(PoseParams) -> f64 + Send + Sync + 'static,
+        evaluator: AreaEvaluator,
     ) -> Self {
         Self {
-            area: Box::new(area),
+            evaluator,
             settings,
             reach,
             twist: base.twist(),
@@ -334,21 +368,23 @@ impl ContactPass {
         }
     }
 
-    /// Tabulates the next few poses; false once none is left.
+    /// Tabulates the next poses; false once none is left.
     ///
     /// # Errors
-    /// Never for a pass made here; a mismatched answer would be a bug.
-    pub fn step(&mut self) -> Result<bool> {
+    /// If the GPU fails; never on the CPU for a pass made here.
+    pub async fn step(&mut self) -> Result<bool> {
         let Some(req) = self.pass.next() else {
             return Ok(false);
         };
         let start = self.slab.len();
-        let pairs = &req.pairs[start..req.pairs.len().min(start + POSES_PER_STEP)];
-        let (twist, r, omega, area) = (self.twist, req.r, req.omega, &self.area);
+        let end = req.pairs.len().min(start + self.evaluator.poses_per_step());
+        let (twist, r, omega) = (self.twist, req.r, req.omega);
         let dir = |v: usize| Vector3::from(req.vertices[v]);
-        let values = crate::par_map(pairs.to_vec(), |[i, j]| {
-            area(PoseParams::new(twist, r, omega, &dir(i), &dir(j)))
-        });
+        let poses: Vec<PoseParams> = req.pairs[start..end]
+            .iter()
+            .map(|&[i, j]| PoseParams::new(twist, r, omega, &dir(i), &dir(j)))
+            .collect();
+        let values = self.evaluator.areas(&poses).await?;
         self.slab.extend(values);
         if self.slab.len() == req.pairs.len() {
             self.pass.submit(&self.slab)?;
@@ -366,9 +402,9 @@ impl ContactPass {
     /// Steps to the end, reporting each step.
     ///
     /// # Errors
-    /// If `on_progress` cancels.
-    fn run(&mut self, on_progress: OnContactProgress) -> Result<()> {
-        while self.step()? {
+    /// If `on_progress` cancels, or the GPU fails.
+    async fn run(&mut self, on_progress: OnContactProgress<'_>) -> Result<()> {
+        while self.step().await? {
             if let Some(report) = on_progress {
                 let (done, total) = self.progress();
                 anyhow::ensure!(report(done, total).is_continue(), "contact pass cancelled");
@@ -405,8 +441,9 @@ impl ContactTable {
         on_progress: OnContactProgress,
         area: impl Fn(PoseParams) -> f64 + Send + Sync + 'static,
     ) -> Result<Self> {
-        let mut pass = ContactPass::with_area(base, spec, reach, settings, area);
-        pass.run(on_progress)?;
+        let evaluator = AreaEvaluator::Fixed(Box::new(area));
+        let mut pass = ContactPass::with_evaluator(base, spec, reach, settings, evaluator);
+        pollster::block_on(pass.run(on_progress))?;
         pass.finish(base)
     }
 
@@ -468,6 +505,7 @@ impl ScanArchive {
     /// # Errors
     /// If the settings are invalid for these bodies' atom kinds, or
     /// `on_progress` cancels the pass.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn tabulate_contact(
         &mut self,
         settings: &ContactSettings,
@@ -477,20 +515,20 @@ impl ScanArchive {
     ) -> Result<()> {
         let [a, b] = bodies;
         let surface = ContactSurface::new(a, b, kinds, settings)?;
-        let mut pass = self.contact_pass(surface, settings.clone());
-        pass.run(on_progress)?;
+        let mut pass = pollster::block_on(self.contact_pass(surface, settings.clone()));
+        pollster::block_on(pass.run(on_progress))?;
         self.finish_contact(pass)
     }
 
     /// The second scan pass of `surface`, made with `settings`, to step and
     /// hand back to [`finish_contact`](Self::finish_contact).
-    pub(crate) fn contact_pass(
+    pub(crate) async fn contact_pass(
         &self,
         surface: ContactSurface,
         settings: ContactSettings,
     ) -> ContactPass {
         let temperature = self.settings.temperature;
-        ContactPass::new(&self.table, surface, settings, temperature)
+        ContactPass::new(&self.table, surface, settings, temperature).await
     }
 
     /// Keeps a finished `pass` as this scan's contact table.
@@ -898,5 +936,73 @@ mod truncation_tests {
             warning.as_deref().is_some_and(|w| w.contains("8.8")),
             "{warning:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::AdaptiveBuilder;
+    use faunus::topology::Topology;
+
+    /// A cluster of seven beads, centre plus six at ±3 Å, centre picked.
+    fn cluster(top: &Topology) -> Structure {
+        let xyz =
+            "7\n\nLEU 0 0 0\nLYS 3 0 0\nLYS -3 0 0\nLEU 0 3 0\nLYS 0 -3 0\nLYS 0 0 3\nLEU 0 0 -3\n";
+        Structure::from_xyz_str(xyz, top.atomkinds()).unwrap()
+    }
+
+    /// A flat-energy table spanning overlap to just out of reach.
+    fn base() -> Table6DAdaptive<f32> {
+        let beta = 1.0 / crate::thermal_energy(298.15);
+        let mut builder =
+            AdaptiveBuilder::new(7.0, 18.0, 1.0, std::f64::consts::TAU / 4.0, 1, 1e-9, beta);
+        for ri in 0..builder.n_r() {
+            let n = builder.vertex_directions(builder.current_level()).len();
+            for oi in 0..builder.n_omega() {
+                builder.set_slab(ri, oi, &vec![0.0; n * n]);
+            }
+            builder.finish_r_slice(ri);
+        }
+        builder.build()
+    }
+
+    // Invariant V7: the contact table is the same, to f32 rounding, whichever
+    // backend tabulated it.
+    #[test]
+    fn contact_table_cpu_vs_gpu_agree() {
+        let Ok(ctx) = GpuContext::new(Limits::Default) else {
+            eprintln!("no GPU adapter: skipping GPU test");
+            return;
+        };
+        let mut top = Topology::from_str_partial(
+            "atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n  - {name: LYS, mass: 1.0, sigma: 5.0}\n",
+        )
+        .unwrap();
+        top.finalize_atoms().unwrap();
+        let body = cluster(&top);
+        let settings = ContactSettings::default();
+        let surface = ContactSurface::new(&body, &body, top.atomkinds(), &settings).unwrap();
+        let base = base();
+        let table = |evaluator| {
+            let spec = every_pose(base.n_r);
+            let mut pass = ContactPass::with_evaluator(
+                &base,
+                spec,
+                surface.r_cutoff(),
+                settings.clone(),
+                evaluator,
+            );
+            pollster::block_on(pass.run(None)).unwrap();
+            pass.finish(&base).unwrap().areas
+        };
+        let gpu = GpuTwoBody::new(&ctx.device, &ctx.queue, surface.body.clone()).unwrap();
+        let cpu = table(AreaEvaluator::Cpu(surface.body.clone()));
+        let gpu = table(AreaEvaluator::Gpu(gpu));
+        assert!(cpu.data.iter().filter(|&&a| a > 1.0).count() > 100);
+        for (c, g) in cpu.data.iter().zip(&gpu.data) {
+            let (c, g) = (f64::from(*c), f64::from(*g));
+            assert!((g - c).abs() <= 1e-3 * c + 0.05, "GPU {g} vs CPU {c}");
+        }
     }
 }

@@ -523,7 +523,8 @@ $A$ is the Voronoi contact area between the beads, with the scan's bead radii an
 ([voronota-lt](https://github.com/kliment-olechnovic/voronota)). Every bead shapes the contact
 faces, but only faces between two selected beads count, and a selection must pick beads of
 both proteins. Because $A$ depends on geometry alone,
-`duello scan --contact` tabulates it once, in a second pass after the energy scan.
+`duello scan --contact` tabulates it once, in a second pass after the energy scan. The pass runs
+on the GPU when one is available, in the browser too, and otherwise on the CPU.
 [duello-web](https://mlund.github.io/duello-web/) then recomputes $w(R)$, $B_2$ and $K_d$ as
 $\varepsilon$ and $C_3$ change, so both can be fitted to experiment. `duello nbody` takes fixed
 values, which also apply to `--dynamic` runs.
