@@ -37,8 +37,7 @@ flate2 = {version = "1.0", default-features = false}
 textplots = { version = "0.8", optional = true }
 rgb = "0.8"
 nu-ansi-term = { version = "0.50", optional = true }
-# Git rev until 0.8 is on crates.io.
-voronota-ltr = { git = "https://github.com/mlund/voronota-ltr", rev = "0133630", default-features = false, features = ["wgpu"] }
+voronota-ltr = { version = "0.8", default-features = false, features = ["wgpu"] }
 icotable = { git = "https://github.com/mlund/icotable.git", rev = "7bc3b0c" }
 num-traits = "0.2"
 rand = {version = "0.8", default-features = false}

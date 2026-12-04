@@ -1824,7 +1824,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2341,7 +2341,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3786,7 +3786,8 @@ dependencies = [
 [[package]]
 name = "voronota-ltr"
 version = "0.8.0"
-source = "git+https://github.com/mlund/voronota-ltr?rev=0133630#013363035ad039d64773567eedab9524a92cbd68"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ad83b110dd35e02dd7a7288ca74b7a42c1adc682cfc3958470d576728c4f79a"
 dependencies = [
  "bytemuck",
  "clap",
@@ -4100,7 +4101,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
