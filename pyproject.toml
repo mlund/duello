@@ -11,7 +11,8 @@ compatibility = "manylinux2014"
 
 [project]
 name = "duello"
-version = "0.14.0"
+# From Cargo.toml, so a release bumps one file.
+dynamic = ["version"]
 readme = "README.md"
 dependencies = [
     "pdb2xyz>=0.1.2",

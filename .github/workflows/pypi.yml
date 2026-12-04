@@ -1,6 +1,10 @@
 name: PyPI
 
+# A `v*` tag publishes, as releases here are tags; a GitHub release of an
+# already-published tag is skipped by PyPI as a duplicate.
 on:
+  push:
+    tags: ["v*"]
   release:
     types: [published]
   workflow_dispatch:
@@ -84,13 +88,18 @@ jobs:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     needs: [linux, macos, windows, sdist]
-    if: github.event_name == 'release'
+    if: github.event_name != 'workflow_dispatch'
     environment:
       name: pypi
       url: https://pypi.org/p/duello
     permissions:
       id-token: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml version
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "${GITHUB_REF_NAME#v}" = "$version" || { echo "tag $GITHUB_REF_NAME != $version"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
@@ -98,3 +107,5 @@ jobs:
           merge-multiple: true
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
