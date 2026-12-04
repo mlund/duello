@@ -62,5 +62,3 @@ nalgebra-sparse = "0.11"
 name = "duello"
 required-features = ["cli"]
 
-[dev-dependencies]
-lazy_static = "1.5"

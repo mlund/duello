@@ -783,7 +783,6 @@ dependencies = [
  "iter_num_tools",
  "itertools 0.14.0",
  "itertools-num",
- "lazy_static",
  "log",
  "molly 0.7.0",
  "nalgebra 0.34.2",
