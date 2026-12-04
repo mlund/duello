@@ -60,6 +60,14 @@ pub struct NBodyArgs {
     /// more often by default
     #[arg(long)]
     centres_only: bool,
+    /// Cosolute transfer free energy per contact area and molarity, ε
+    /// (kJ·mol⁻¹·Å⁻²·M⁻¹); adds −ε·C₃·A per pair (needs a `scan --contact`).
+    /// Positive for an excluded cosolute, which attracts
+    #[arg(long, requires = "contact_molarity", allow_hyphen_values = true)]
+    contact_epsilon: Option<f64>,
+    /// Cosolute molarity C₃ (mol/L) for the contact term
+    #[arg(long, requires = "contact_epsilon")]
+    contact_molarity: Option<f64>,
     /// Output prefix: writes PREFIX.csv, PREFIX.rdf.csv (g(r)) and PREFIX.traj
     #[arg(short = 'o', long, default_value = "nbody")]
     output: PathBuf,
@@ -101,7 +109,9 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
     let archive = bundle
         .scan
         .with_context(|| format!("{} holds no scan", args.scan.display()))?;
-    let mut run = NBodyRun::start(&archive, spec(args), RESIDUE_FORM_FACTORS)?;
+    let spec = spec(args)?;
+    let contact = spec.contact;
+    let mut run = NBodyRun::start(&archive, spec, RESIDUE_FORM_FACTORS)?;
     if args.dynamic.enabled() {
         let session = &bundle.session;
         return dynamic::run(
@@ -109,7 +119,7 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
             session,
             &archive,
             &mut run,
-            args.seed,
+            (args.seed, contact),
             &args.output,
         );
     }
@@ -127,7 +137,7 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
     Ok(())
 }
 
-fn spec(args: &NBodyArgs) -> RunSpec {
+fn spec(args: &NBodyArgs) -> Result<RunSpec> {
     let mut spec = RunSpec::new(args.bodies, args.protein_molarity);
     spec.copies = args.copies;
     spec.seed = args.seed;
@@ -143,7 +153,10 @@ fn spec(args: &NBodyArgs) -> RunSpec {
         diameter: args.msa_diameter,
         debye_length: args.msa_debye_length,
     };
-    spec
+    if let (Some(epsilon), Some(molarity)) = (args.contact_epsilon, args.contact_molarity) {
+        spec.contact = duello::contact::CosoluteContact::new(epsilon, molarity)?;
+    }
+    Ok(spec)
 }
 
 /// Appends rather than `with_extension`, which would cut a prefix such as

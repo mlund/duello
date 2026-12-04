@@ -27,6 +27,8 @@ pub struct WebScanRequest {
     /// `None` with the exact GPU pair kernel.
     pub grid: Option<GridSpec>,
     pub settings: ScanSettings,
+    /// `Some` adds a second pass tabulating cosolute contact areas.
+    pub contact: Option<crate::contact::ContactSettings>,
 }
 
 impl WebScanRequest {
@@ -38,6 +40,7 @@ impl WebScanRequest {
             chains: Default::default(),
             grid: Some(GridSpec::default()),
             settings,
+            contact: None,
         }
     }
 }
@@ -46,12 +49,50 @@ impl WebScanRequest {
 /// and what it exports can't drift apart.
 pub type WebScanResult = ScanArchive;
 
+/// A finished energy scan, and its contact pass if requested. The caller
+/// paces the pass with [`step`](Self::step), so a browser stays responsive
+/// and Stop works throughout.
+pub struct WebScan {
+    archive: WebScanResult,
+    contact: Option<crate::contact::ContactPass>,
+}
+
+impl WebScan {
+    /// Tabulates a few more contact poses: poses done and in all, or None
+    /// once there are none left.
+    ///
+    /// # Errors
+    /// Never for a pass made here.
+    pub fn step(&mut self) -> anyhow::Result<Option<(usize, usize)>> {
+        let Some(pass) = &mut self.contact else {
+            return Ok(None);
+        };
+        Ok(pass.step()?.then(|| pass.progress()))
+    }
+
+    /// The archive, with the contact table once [`step`](Self::step) is done.
+    ///
+    /// # Errors
+    /// If the contact pass is unfinished.
+    pub fn finish(self) -> anyhow::Result<WebScanResult> {
+        let mut archive = self.archive;
+        if let Some(pass) = self.contact {
+            archive.finish_contact(pass)?;
+        }
+        Ok(archive)
+    }
+}
+
 struct PreparedScan {
     sr_splines: SplinedPotentials,
     system: PairSystem,
     medium: Medium,
     /// The request's, with R_min settled: an auto one needs the bodies.
     settings: ScanSettings,
+    contact: Option<(
+        crate::contact::ContactSurface,
+        crate::contact::ContactSettings,
+    )>,
 }
 
 fn prepare_scan(req: &WebScanRequest) -> anyhow::Result<PreparedScan> {
@@ -96,6 +137,15 @@ fn prepare_scan(req: &WebScanRequest) -> anyhow::Result<PreparedScan> {
         settings.dr,
         settings.rmax,
     )?;
+    // The contact pass runs after the scan, so its inputs are checked now.
+    let contact = (req.contact.as_ref())
+        .map(|settings| {
+            let kinds = system.topology.atomkinds();
+            let surface =
+                crate::contact::ContactSurface::new(&system.ref_a, &system.ref_b, kinds, settings);
+            anyhow::Ok((surface?, settings.clone()))
+        })
+        .transpose()?;
     Ok(PreparedScan {
         sr_splines,
         system,
@@ -104,6 +154,7 @@ fn prepare_scan(req: &WebScanRequest) -> anyhow::Result<PreparedScan> {
             rmin,
             ..settings.clone()
         },
+        contact,
     })
 }
 
@@ -139,10 +190,10 @@ fn build_result(
     prep: &PreparedScan,
     params: &ScanParams,
     scan: ScanResult,
-) -> anyhow::Result<ScanArchive> {
+) -> anyhow::Result<WebScan> {
     let system = &prep.system;
     let topology_yaml = system.generated.as_ref().map(|cg| cg.topology.clone());
-    ScanArchive::from_scan(
+    let archive = ScanArchive::from_scan(
         prep.settings.clone(),
         params,
         scan,
@@ -150,14 +201,17 @@ fn build_result(
         system.multipoles.clone(),
         system.topology.atomkinds(),
         topology_yaml.unwrap_or_default(),
-    )
+    )?;
+    let contact =
+        (prep.contact.clone()).map(|(surface, settings)| archive.contact_pass(surface, settings));
+    Ok(WebScan { archive, contact })
 }
 
 /// Run the complete scan pipeline asynchronously (required for WASM).
 pub async fn run_scan_async(
     req: WebScanRequest,
     progress: OnProgress<'_>,
-) -> anyhow::Result<WebScanResult> {
+) -> anyhow::Result<WebScan> {
     let prep = prepare_scan(&req)?;
     let (a, b) = (prep.system.ref_a.clone(), prep.system.ref_b.clone());
     let coulomb = prep.system.pair_matrix.coulomb_params();
@@ -178,7 +232,7 @@ async fn scan_async(
     prep: &PreparedScan,
     backend: &impl AsyncEnergyBackend,
     progress: OnProgress<'_>,
-) -> anyhow::Result<WebScanResult> {
+) -> anyhow::Result<WebScan> {
     let scan_params = build_scan_params(prep);
     log::info!("Running 6D scan (async)...");
     let scan_result = compute_scan_async(&scan_params, backend, progress).await?;
@@ -189,7 +243,7 @@ async fn scan_async(
 ///
 /// This is the primary entry point for the native desktop UI.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_scan(req: WebScanRequest, progress: OnProgress) -> anyhow::Result<WebScanResult> {
+pub fn run_scan(req: WebScanRequest, progress: OnProgress) -> anyhow::Result<WebScan> {
     // Both GPU backends batch, so the async path does the same work; sharing
     // it keeps backend selection in one place.
     pollster::block_on(run_scan_async(req, progress))
@@ -207,7 +261,7 @@ pub(crate) mod tests {
         prep: &PreparedScan,
         backend: &(impl EnergyBackend + Sync),
         progress: OnProgress,
-    ) -> anyhow::Result<WebScanResult> {
+    ) -> anyhow::Result<WebScan> {
         let scan_params = build_scan_params(prep);
         let scan_result = compute_scan(&scan_params, backend, progress)?;
         build_result(prep, &scan_params, scan_result)
@@ -275,6 +329,7 @@ pub(crate) mod tests {
                 subdivision: Subdivision::default(),
                 coulomb_cutoff: None,
             },
+            contact: None,
         }
     }
 
@@ -297,7 +352,45 @@ pub(crate) mod tests {
         let energy = prepare_scan(req).unwrap().system;
         let backend =
             crate::backend::cpu::CpuBackend::new(energy.ref_a, energy.ref_b, energy.pair_matrix);
-        scan_sync(&prep, &backend, None).unwrap()
+        scan_sync(&prep, &backend, None).unwrap().finish().unwrap()
+    }
+
+    // A homodimer's contact pass steps to its end, and the HalfTurn table it
+    // fills survives a save.
+    #[test]
+    fn contact_pass_reports_progress_and_is_saved() {
+        let peptide = ["LEU", "LYS", "LEU"];
+        let req = WebScanRequest {
+            contact: Some(crate::contact::ContactSettings {
+                selection: "all".into(),
+                ..Default::default()
+            }),
+            ..request(&peptide, &peptide)
+        };
+        // Into contact: these short peptides stop touching before 20 Å.
+        let req = WebScanRequest {
+            settings: ScanSettings {
+                rmin_auto: true,
+                rmax: 20.0,
+                ..req.settings.clone()
+            },
+            ..req
+        };
+        let prep = prepare_scan(&req).unwrap();
+        let energy = prepare_scan(&req).unwrap().system;
+        let backend =
+            crate::backend::cpu::CpuBackend::new(energy.ref_a, energy.ref_b, energy.pair_matrix);
+        let mut scan = scan_sync(&prep, &backend, None).unwrap();
+        let mut last = None;
+        while let Some(progress) = scan.step().unwrap() {
+            last = Some(progress);
+        }
+        assert!(last.is_some_and(|(done, total)| done == total), "{last:?}");
+        let archive = scan.finish().unwrap();
+        let reloaded = reloaded(&archive);
+        let cosolute = crate::contact::CosoluteContact::new(0.05, 1.0).unwrap();
+        let (_, shifted) = reloaded.thermodynamics(cosolute).unwrap();
+        assert!(shifted.b2() < archive.virial.b2(), "contacts must attract");
     }
 
     /// The web app gets the CLI's default: the grid at 1.0 Å, all chains.
@@ -321,7 +414,7 @@ pub(crate) mod tests {
             grid: Some(spec),
             ..request(&peptide, &peptide)
         };
-        let archive = run_scan(req, None).unwrap(); // wraps run_scan_async
+        let archive = run_scan(req, None).unwrap().finish().unwrap(); // wraps run_scan_async
         assert_eq!(archive.backend, ScanBackend::Grid(spec));
     }
 

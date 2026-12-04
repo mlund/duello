@@ -52,6 +52,8 @@
   - [Angular Resolution](#angular-resolution)
   - [Adaptive Resolution](#adaptive-resolution)
   - [Interaction Range](#interaction-range)
+  - [Coulomb Cutoff](#coulomb-cutoff)
+  - [Cosolute Contact Term](#cosolute-contact-term)
   - [Spline Grid](#spline-grid)
   - [Compute Backends](#compute-backends)
 - [Interaction Models](#interaction-models)
@@ -198,6 +200,11 @@ duello scan \
 | `--locator`              | geodesic      | Angular mesh: `geodesic` (near-uniform, search) or `lattice` (closed-form lookup) |
 | `--xtcfile`              | --            | Export all table poses as an XTC trajectory (see [Trajectory Output](#trajectory-output)) |
 | `--fixed-dielectric`     | --            | Override dielectric constant                          |
+| `--contact`              | --            | Also tabulate contact areas for a [cosolute term](#cosolute-contact-term); needs `--savescan` |
+| `--contact-selection`    | hydrophobic   | Beads that carry the term ([atom-kind selection](https://github.com/mlund/faunus-rs/blob/main/faunus/docs/selection_language.md#atom-kind-selections)) |
+| `--contact-probe`        | 1.4           | Probe radius for the contact tessellation (angstrom)  |
+| `--contact-ndiv`         | 2             | Finest icosphere level for contact areas; finer scan levels interpolate |
+| `--contact-skip-above`   | 20            | Poses above this pair energy (kT) get no contact area |
 
 **PDB/CIF-only options:**
 
@@ -298,6 +305,7 @@ production sweeps. The copies are independent runs, which the error columns comp
 | `--translation`, `--rotation` | 3 Å, 0.2 rad | Starting move steps                                   |
 | `--fixed-steps`        | --             | Keep the move steps instead of tuning them                  |
 | `--msa-diameter`, `--msa-debye-length` | from the scan | Charged-sphere (MSA) reference for `S_HSY`     |
+| `--contact-epsilon`, `--contact-molarity` | -- | [Cosolute term](#cosolute-contact-term) ε (kJ·mol⁻¹·Å⁻²·M⁻¹) and _C₃_ (mol/L); needs a scan made with `--contact` |
 | `--seed`               | 1              | Random seed                                                 |
 | `-o, --output`         | nbody          | Output prefix                                               |
 
@@ -494,6 +502,46 @@ For example, the lipase many-body reference of
 interaction at 5 Debye lengths. Use a topology with
 `!AshbaughHatch {mixing: LorentzBerthelot, cutoff: 46.9}` and
 `hydrophobicity: !Lambda 1.0` atoms, and scan with `--coulomb-cutoff 46.9`.
+
+## Cosolute Contact Term
+
+An osmolyte or ion that is excluded from, or accumulates at, the protein surface changes the free
+energy of burying that surface. Proteins in contact bury surface, so a cosolute adds
+
+$$
+\Delta G_c(R,\mathbf{\Omega}) = -\varepsilon\, C_3\, A(R,\mathbf{\Omega})
+$$
+
+to each pose. Here $A$ is the contact area (Å²) between selected beads of the two proteins, $C_3$
+the cosolute molarity, and $\varepsilon$ a transfer free energy per area and molarity
+(kJ·mol⁻¹·Å⁻²·M⁻¹). An excluded cosolute has $\varepsilon > 0$, and the term attracts, as in
+salting out; an accumulated one has $\varepsilon < 0$ and repels. The term is added to the pair
+energy of each pose before the Boltzmann average, so $w(R)$ and $B_2$ follow from
+$V(R,\mathbf{\Omega}) + \Delta G_c(R,\mathbf{\Omega})$. $\varepsilon = 0$, the default, turns it off.
+
+$A$ is the Voronoi contact area between the beads, with the scan's bead radii and a solvent probe
+([voronota-lt](https://github.com/kliment-olechnovic/voronota)). Every bead shapes the contact
+faces, but only faces between two selected beads count, and a selection must pick beads of
+both proteins. Because $A$ depends on geometry alone,
+`duello scan --contact` tabulates it once, in a second pass after the energy scan.
+[duello-web](https://mlund.github.io/duello-web/) then recomputes $w(R)$, $B_2$ and $K_d$ as
+$\varepsilon$ and $C_3$ change, so both can be fitted to experiment. `duello nbody` takes fixed
+values, which also apply to `--dynamic` runs.
+
+Two approximations keep the second pass short:
+
+- $A$ varies smoothly with orientation, so it is evaluated on a coarser icosphere
+  (`--contact-ndiv`, default 2) and interpolated onto finer scan levels. Each level up costs
+  about 16 times more.
+- Poses with $V$ above `--contact-skip-above` (default $20\,k_BT$) are skipped. Their
+  Boltzmann weight is below $10^{-8}$, and a $\Delta G_c$ of a few $k_BT$ can't bring them back.
+  If $\varepsilon C_3$ times the largest tabulated area exceeds half the threshold, duello and
+  duello-web warn that attraction is underestimated; rescan with a higher threshold.
+
+Contacts can extend to $R = R_a + R_b + 2(r_\text{max} + r_\text{probe})$, where $R_a$, $R_b$
+are the protein radii and $r_\text{max}$ the largest bead radius. If that exceeds `--rmax`, the
+scan warns and the term is missing beyond `--rmax`; raise `--rmax` to include it. Binding modes
+are ranked by $V$ alone.
 
 ## Spline Grid
 

@@ -121,6 +121,18 @@ impl VirialCoeff {
         }
     }
 
+    /// B₂₂ of another PMF on the same σ, reference and pairing, e.g. after an
+    /// energy term is added.
+    ///
+    /// # Errors
+    /// If the PMF has fewer than two points or is unsorted.
+    pub fn with_pmf(&self, pmf: &[crate::report::PmfPoint]) -> anyhow::Result<Self> {
+        let points = pmf.iter().map(|p| (p.r, p.free_energy));
+        Ok(Self::from_pmf(points, Some(self.sigma))?
+            .homo_dimer(self.homo_dimer)
+            .with_reference(self.reference))
+    }
+
     /// Takes B₂₂* and K_a relative to `b2_ref` (Å³), e.g. from [`crate::steric::Steric`].
     pub fn with_reference(self, b2_ref: f64) -> Self {
         Self {

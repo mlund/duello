@@ -210,9 +210,12 @@ impl DynamicRun {
         let (n_bodies, box_length) = check_start(archive, start, spec.copies, spec.burn_in)?;
         let setup = Setup::new(archive, reference, n_bodies, box_length, equilibrated, spec)?;
         let spec = &setup.spec;
+        let table = archive
+            .table_with(spec.contact)
+            .map_err(|e| DynamicsError::BadStart(format!("{e:#}")))?;
         let propagator = Propagator::new(
             gpu.0.clone(),
-            &archive.table,
+            &table,
             dynamics,
             box_length,
             start,

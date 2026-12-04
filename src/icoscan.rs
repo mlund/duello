@@ -95,6 +95,8 @@ pub struct SaveScan {
     pub topology_yaml: String,
     /// Titration moments of A and B, kept beside their bodies.
     pub multipoles: [Option<crate::archive::Multipole>; 2],
+    /// Tabulate contact areas in a second pass over the finished table.
+    pub contact: Option<crate::contact::ContactSettings>,
 }
 
 /// Progress of a running scan, reported after each R-bin.
@@ -564,8 +566,7 @@ fn save_archive<B: EnergyBackend>(
     result: ScanResult,
     backend: &B,
 ) -> anyhow::Result<crate::archive::ScanArchive> {
-    log::info!("Saving scan session to {}", save.path.display());
-    let archive = crate::archive::ScanArchive::from_scan(
+    let mut archive = crate::archive::ScanArchive::from_scan(
         save.settings.clone(),
         &config.params,
         result,
@@ -574,6 +575,18 @@ fn save_archive<B: EnergyBackend>(
         &config.atom_kinds,
         save.topology_yaml.clone(),
     )?;
+    if let Some(settings) = &save.contact {
+        let bar = indicatif::ProgressBar::new(0).with_message("contact areas");
+        let progress = |done, total| {
+            bar.set_length(total as u64);
+            bar.set_position(done as u64);
+            std::ops::ControlFlow::Continue(())
+        };
+        let bodies = [backend.ref_a(), backend.ref_b()];
+        archive.tabulate_contact(settings, bodies, &config.atom_kinds, Some(&progress))?;
+        bar.finish_and_clear();
+    }
+    log::info!("Saving scan session to {}", save.path.display());
     let bundle = crate::bundle::BundleRef {
         session: &Default::default(),
         scan: Some(&archive),

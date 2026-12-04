@@ -33,6 +33,8 @@ pub struct DynamicSpec {
     pub record_trajectory: bool,
     /// Recording stops before this many bytes; the report says so.
     pub max_trajectory_bytes: u64,
+    /// Cosolute contact energy added to every pair; off by default.
+    pub contact: crate::contact::CosoluteContact,
 }
 
 impl Default for DynamicSpec {
@@ -48,6 +50,7 @@ impl Default for DynamicSpec {
             seed: 1,
             record_trajectory: false,
             max_trajectory_bytes: 256 << 20,
+            contact: Default::default(),
         }
     }
 }

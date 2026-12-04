@@ -398,6 +398,24 @@ enum Commands {
         /// to match a cutoff simulation
         #[arg(long)]
         coulomb_cutoff: Option<f64>,
+        /// Also tabulate cosolute contact areas per pose, in a second pass, so
+        /// duello-web and `nbody` can add −ε·C₃·A (needs --savescan)
+        #[arg(long)]
+        contact: bool,
+        /// Beads carrying the contact term; atom-kind keywords only
+        #[arg(long, default_value = "hydrophobic", requires = "contact")]
+        contact_selection: String,
+        /// Probe radius for the contact tessellation (angstroms)
+        #[arg(long, default_value_t = 1.4, requires = "contact")]
+        contact_probe: f64,
+        /// Finest icosphere level the contact areas are evaluated on; finer
+        /// scan meshes interpolate from it. Each level up costs ~16× more
+        #[arg(long, default_value_t = 2, requires = "contact")]
+        contact_ndiv: usize,
+        /// Skip contact areas of poses whose energy exceeds this (kT); raise it
+        /// for a cosolute term of more than half this, which the scan warns of
+        #[arg(long, default_value_t = 20.0, requires = "contact")]
+        contact_skip_above: f64,
         #[command(flatten)]
         cg: CgArgs,
         /// Validate the input and stop before scanning (dry run; writes no files)
@@ -536,7 +554,28 @@ fn save_scan_request(
         settings,
         topology_yaml,
         multipoles,
+        contact: contact_settings(cmd),
     })
+}
+
+/// `Some` with `--contact`.
+fn contact_settings(cmd: &Commands) -> Option<duello::contact::ContactSettings> {
+    match cmd {
+        Commands::Scan {
+            contact: true,
+            contact_selection,
+            contact_probe,
+            contact_ndiv,
+            contact_skip_above,
+            ..
+        } => Some(duello::contact::ContactSettings {
+            selection: contact_selection.clone(),
+            probe_radius: *contact_probe,
+            max_ndiv: *contact_ndiv,
+            skip_above: *contact_skip_above,
+        }),
+        _ => None,
+    }
 }
 
 /// Calculate energy of all two-body poses
@@ -563,6 +602,12 @@ fn do_scan(cmd: &Commands) -> Result<()> {
         grid_spacing,
         grid_cap,
         coulomb_cutoff,
+        // Read by `contact_settings`.
+        contact: _,
+        contact_selection: _,
+        contact_probe: _,
+        contact_ndiv: _,
+        contact_skip_above: _,
         cg,
         check,
     } = cmd
@@ -672,6 +717,15 @@ fn do_scan(cmd: &Commands) -> Result<()> {
             .transpose()?,
     };
     icoscan::validate(&scan_config.params)?;
+    // The contact pass runs after the scan, so its inputs are checked now.
+    if let Some(settings) = contact_settings(cmd) {
+        anyhow::ensure!(
+            savescan.is_some(),
+            "--contact stores its table in the session, so it needs --savescan"
+        );
+        let kinds = topology.atomkinds();
+        duello::contact::ContactSurface::new(&ref_a, &ref_b, kinds, &settings)?;
+    }
     if *check {
         return input_ok();
     }
