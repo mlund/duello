@@ -802,7 +802,7 @@ dependencies = [
  "serde_json",
  "textplots",
  "thiserror 2.0.18",
- "voronota-ltr 0.7.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "voronota-ltr 0.8.0",
  "web-time",
  "wgpu",
  "yaml_serde",
@@ -3781,6 +3781,21 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "voronota-ltr"
+version = "0.8.0"
+source = "git+https://github.com/mlund/voronota-ltr?rev=0133630#013363035ad039d64773567eedab9524a92cbd68"
+dependencies = [
+ "bytemuck",
+ "clap",
+ "env_logger 0.11.11",
+ "futures-channel",
+ "log",
+ "nalgebra 0.34.2",
+ "rayon",
+ "wgpu",
 ]
 
 [[package]]
