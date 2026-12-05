@@ -2,10 +2,10 @@
 //! its steps from.
 
 use super::clock::Dynamics;
-use super::hydro::{water_viscosity, Diffusion, HydroModel};
-use super::hydro::{MAX_VISCOSITY, MIN_VISCOSITY, VISCOSITY};
-use super::{within, DynamicsError};
-use crate::archive::{ScanArchive, StructureFile};
+use super::DynamicsError;
+use crate::allatom::AllAtom;
+use crate::archive::{CgBody, ScanArchive, StructureFile};
+use crate::hydro::{self, Diffusion, HydroContext, Solvent};
 use serde::{Deserialize, Serialize};
 
 /// Inputs of a dynamic run; serde, so a session can save them.
@@ -77,16 +77,6 @@ pub struct DynamicReference {
     pub hydro_context: Option<HydroContext>,
 }
 
-/// hydrocrab's anisotropic relaxation times. Context only: rotation is
-/// isotropic with D_r, so its own times are 1/(2D_r) and 1/(6D_r).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HydroContext {
-    /// τ₁…τ₅, ns, longest first.
-    pub relaxation_times: [f64; 5],
-    /// ns; what fluorescence anisotropy would measure.
-    pub harmonic_mean_relaxation_time: f64,
-}
-
 /// What a supplied diffusion is called in reports.
 const GIVEN: &str = "given";
 
@@ -104,27 +94,23 @@ pub fn reference(
 ) -> Result<DynamicReference, DynamicsError> {
     // One temperature for kT, η and hydrodynamics (I5).
     let temperature = archive.settings.temperature;
-    let viscosity = match spec.viscosity {
-        Some(eta) => Some(within(VISCOSITY, eta, MIN_VISCOSITY, MAX_VISCOSITY)?),
-        // Given D's need no η; it only scales the microviscosity then.
-        None if spec.diffusion.is_some() => water_viscosity(temperature).ok(),
-        None => Some(water_viscosity(temperature)?),
-    };
-    let (diffusion, model, context) = match (spec.diffusion, structure, viscosity) {
-        (Some([t, r]), _, _) => (Diffusion::new(t, r)?, GIVEN.to_string(), None),
-        (None, Some(file), Some(eta)) => {
-            let model = HydroModel::DEFAULT;
-            let (d, context) = Diffusion::with_context(
-                file,
-                &archive.bodies[0],
-                archive.settings.single_bead,
-                temperature,
-                eta,
-                model,
-            )?;
-            (d, model.label().to_string(), Some(context))
+    let (diffusion, model, context, viscosity) = match (spec.diffusion, structure) {
+        (Some([t, r]), _) => {
+            let viscosity = given_diffusion_viscosity(spec.viscosity, temperature)?;
+            (Diffusion::new(t, r)?, GIVEN.to_string(), None, viscosity)
         }
-        (None, _, _) => return Err(DynamicsError::NoStructure),
+        (None, Some(file)) => {
+            let solvent = match spec.viscosity {
+                Some(eta) => Solvent::new(temperature, eta)?,
+                None => Solvent::water(temperature)?,
+            };
+            let body = &archive.bodies[0];
+            let single_bead = archive.settings.single_bead;
+            let (d, context) = structure_diffusion(file, body, single_bead, &solvent)?;
+            let model = hydro::MODEL.to_string();
+            (d, model, Some(context), Some(solvent.viscosity()))
+        }
+        (None, None) => return Err(DynamicsError::NoStructure),
     };
     let dynamics = match spec.time_step {
         Some(dt) => Dynamics::new(diffusion, dt)?,
@@ -140,6 +126,31 @@ pub fn reference(
         model,
         hydro_context: context,
     })
+}
+
+/// Given D's need no η, so no temperature limit; it only scales the
+/// microviscosity, and is left out when water's is unknown at `temperature`.
+fn given_diffusion_viscosity(
+    viscosity: Option<f64>,
+    temperature: f64,
+) -> Result<Option<f64>, DynamicsError> {
+    Ok(match viscosity {
+        Some(eta) => Some(hydro::checked_viscosity(eta)?),
+        None => Solvent::water(temperature).ok().map(|s| s.viscosity()),
+    })
+}
+
+/// Rigid-body hydrodynamics of `file` as scanned into `body` (same chains
+/// and coarse-graining).
+fn structure_diffusion(
+    file: &StructureFile,
+    body: &CgBody,
+    single_bead: bool,
+    solvent: &Solvent,
+) -> Result<(Diffusion, HydroContext), DynamicsError> {
+    let atoms = AllAtom::new(&file.contents, &file.chains, single_bead, body)
+        .map_err(|e| DynamicsError::StructureMismatch(e.to_string()))?;
+    Ok(hydro::with_context(&[atoms.atoms()], solvent)?)
 }
 
 impl DynamicReference {
@@ -193,6 +204,19 @@ mod tests {
         assert_eq!(reference(&hot, None, &spec).unwrap().viscosity, None);
     }
 
+    /// Only hydrocrab limits the temperature; given D's and η don't need it.
+    #[test]
+    fn a_given_diffusion_and_viscosity_take_any_temperature() {
+        let spec = DynamicSpec {
+            diffusion: Some([10.0, 0.02]),
+            viscosity: Some(1e-3),
+            ..DynamicSpec::default()
+        };
+        let mut hot = archive(true, &["X"]);
+        hot.settings.temperature = 520.0;
+        assert_eq!(reference(&hot, None, &spec).unwrap().viscosity, Some(1e-3));
+    }
+
     #[test]
     fn without_structure_or_override_there_is_no_reference() {
         let r = reference(&archive(true, &["X"]), None, &DynamicSpec::default());
@@ -201,34 +225,28 @@ mod tests {
 
     /// The test archive with 2CDS as its scanned body, at 298.15 K.
     fn lysozyme() -> (ScanArchive, StructureFile) {
-        use crate::backend::test_support::{example_path, scanned_body};
-        let path = example_path("2CDS.cif");
-        let file = StructureFile {
-            name: "2CDS.cif".into(),
-            contents: std::fs::read(&path).unwrap(),
-            chains: vec![],
-        };
-        let body = scanned_body(crate::system::Source::File(&path), &file.chains);
+        use crate::backend::test_support::{example_path, scanned_body, structure_file};
+        let file = structure_file("2CDS.cif");
+        let body = scanned_body(crate::system::Source::File(&example_path("2CDS.cif")), &[]);
         let mut archive = archive(true, &["X"]);
         archive.bodies = [body.clone(), body];
         (archive, file)
     }
 
-    /// The facade adds nothing to Stage 2's hydrodynamics (I5): same T,
+    /// The facade adds nothing to the shared hydrodynamics (I5): same T,
     /// water η at that T, same model.
     #[test]
     fn hydrodynamics_follow_the_scan() {
         let (archive, file) = lysozyme();
         let r = reference(&archive, Some(&file), &DynamicSpec::default()).unwrap();
-        let eta = water_viscosity(298.15).unwrap();
-        let body = &archive.bodies[0];
-        let d =
-            Diffusion::from_structure(&file, body, true, 298.15, eta, HydroModel::DEFAULT).unwrap();
+        let water = Solvent::water(298.15).unwrap();
+        let atoms = AllAtom::new(&file.contents, &[], true, &archive.bodies[0]).unwrap();
+        let d = hydro::diffusion(&[atoms.atoms()], &water).unwrap();
         assert_eq!(
             (r.d_t, r.d_r, r.viscosity),
-            (d.translation(), d.rotation(), Some(eta))
+            (d.translation(), d.rotation(), Some(water.viscosity()))
         );
-        assert_eq!(r.model, HydroModel::DEFAULT.label());
+        assert_eq!(r.model, hydro::MODEL);
         let context = r.hydro_context.unwrap();
         assert!(context
             .relaxation_times
@@ -238,13 +256,8 @@ mod tests {
 
     #[test]
     fn another_molecule_is_a_mismatch() {
-        use crate::backend::test_support::example_path;
         let (archive, _) = lysozyme();
-        let other = StructureFile {
-            name: "7KTZ.pdb".into(),
-            contents: std::fs::read(example_path("7KTZ.pdb")).unwrap(),
-            chains: vec![],
-        };
+        let other = crate::backend::test_support::structure_file("7KTZ.pdb");
         let r = reference(&archive, Some(&other), &DynamicSpec::default());
         assert!(
             matches!(r, Err(DynamicsError::StructureMismatch(_))),

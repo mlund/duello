@@ -1,7 +1,7 @@
 //! Shared fixtures for backend tests: lysozyme pairs scored by the exact CPU path.
 
 use super::{cpu::CpuBackend, PoseParams};
-use crate::archive::CgBody;
+use crate::archive::{CgBody, StructureFile};
 use crate::energy::{CoulombParams, PairMatrix, SplinedPotentials};
 use crate::structure::Structure;
 use crate::system::{CgOptions, PairSpec, PairSystem, Source};
@@ -90,6 +90,15 @@ fn calvados_dir() -> PathBuf {
 /// A tracked file in `examples/calvados3`.
 pub fn example_path(name: &str) -> PathBuf {
     calvados_dir().join(name)
+}
+
+/// A tracked example as a session keeps it, all chains.
+pub fn structure_file(name: &str) -> StructureFile {
+    StructureFile {
+        name: name.into(),
+        contents: std::fs::read(example_path(name)).unwrap(),
+        chains: vec![],
+    }
 }
 
 /// The body a scan of `source` uses: coarse-grained, titrated and centred.

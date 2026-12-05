@@ -636,7 +636,7 @@ pub(crate) mod tests {
     use super::budget::split;
     use super::*;
     use crate::dmc::clock::Dynamics;
-    use crate::dmc::hydro::Diffusion;
+    use crate::hydro::Diffusion;
     use crate::nbody::{test_tables, PairEnergy, Pose};
     use crate::{UnitQuaternion, Vector3};
     use std::sync::Arc;

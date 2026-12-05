@@ -4,20 +4,23 @@
 mod clock;
 mod correlator;
 mod engine;
-mod hydro;
 mod report;
 mod run;
 mod spec;
 
+pub use crate::hydro::HydroContext;
 pub use correlator::WindowCheck;
 #[cfg(test)]
 pub(crate) use report::sample_record;
 pub use report::{DynamicRecord, DynamicReport, Estimate, ExperimentalView, Rescaled};
 pub use run::{estimate_upload, DynamicProgress, DynamicRun, Gpu, GpuStatus, Phase, Precision};
-pub use spec::{reference, DynamicReference, DynamicSpec, HydroContext};
+pub use spec::{reference, DynamicReference, DynamicSpec};
 #[cfg(test)]
 mod philox;
 mod propagator;
+
+// Shared with hydro; `?` converts through `From<HydroError>`.
+use crate::hydro::{positive, within, HydroError};
 
 /// What can stop a dynamic run, worded for experimentalists.
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
@@ -70,26 +73,25 @@ pub enum DynamicsError {
     FrameMismatch(String),
 }
 
-/// Within `[min, max]`; NaN is outside.
-fn within(what: &'static str, value: f64, min: f64, max: f64) -> Result<f64, DynamicsError> {
-    if (min..=max).contains(&value) {
-        Ok(value)
-    } else {
-        Err(DynamicsError::OutOfRange {
-            what,
-            value,
-            min,
-            max,
-        })
-    }
-}
-
-/// Phrased so NaN fails too.
-fn positive(what: &'static str, value: f64) -> Result<f64, DynamicsError> {
-    if value.is_finite() && value > 0.0 {
-        Ok(value)
-    } else {
-        Err(DynamicsError::NonPositive { what, value })
+/// Keeps the variants a DMC caller already matches on.
+impl From<HydroError> for DynamicsError {
+    fn from(e: HydroError) -> Self {
+        match e {
+            HydroError::NonPositive { what, value } => Self::NonPositive { what, value },
+            HydroError::OutOfRange {
+                what,
+                value,
+                min,
+                max,
+            } => Self::OutOfRange {
+                what,
+                value,
+                min,
+                max,
+            },
+            HydroError::ViscosityRange { temperature } => Self::ViscosityRange { temperature },
+            HydroError::Failed(why) => Self::Hydro(why),
+        }
     }
 }
 
