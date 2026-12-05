@@ -87,7 +87,7 @@ fn bead_atoms<'a>(input: &[u8], beads: &'a [cgkitten::Bead]) -> impl Iterator<It
         .filter(move |a| scanned.contains(&(a.chain_id.as_str(), a.res_seq)))
 }
 
-fn moved(mut atom: Atom, to: impl Fn(Vector3) -> Vector3) -> Atom {
+pub(crate) fn moved(mut atom: Atom, to: impl Fn(Vector3) -> Vector3) -> Atom {
     let x = to(Vector3::new(atom.x, atom.y, atom.z));
     (atom.x, atom.y, atom.z) = (x.x, x.y, x.z);
     atom
@@ -229,6 +229,26 @@ mod tests {
         assert_eq!(placed.len(), n_atoms);
         assert!(placed.iter().all(|a| a.chain_id == "B"));
         assert!(AllAtom::new(file.as_bytes(), &[], true, &body).is_err());
+    }
+
+    /// An NMR-style file is scanned as model 1 only, so its atoms must be
+    /// model 1's, not every model's.
+    #[test]
+    fn a_multi_model_file_places_model_one() {
+        let (_, atoms) = lysozyme();
+        let model_1 = [atoms.place(&identity()), atoms.place(&pose())];
+        let model_2 = [atoms.place(&pose()), atoms.place(&identity())];
+        let load = |file: String| {
+            let body = scanned_body(Source::PdbBytes(file.as_bytes()), &[]);
+            let placed = AllAtom::new(file.as_bytes(), &[], true, &body).unwrap();
+            placed
+                .atoms
+                .iter()
+                .map(|a| [a.x, a.y, a.z])
+                .collect::<Vec<_>>()
+        };
+        let single = load(pdb(std::slice::from_ref(&model_1)));
+        assert_eq!(load(pdb(&[model_1, model_2])), single);
     }
 
     /// Viewers read fixed columns (PDB v3.3, ATOM record), not whitespace.
