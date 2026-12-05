@@ -1,7 +1,7 @@
 //! Binding modes as files, shared by the CLI, session extracts and duello-web
 //! so that each saves the same bytes.
 
-use super::{binding_modes, ModeSpec, Modes};
+use super::{binding_modes, mode_atoms, ModeSpec, Modes};
 use crate::allatom::{pdb, AllAtom};
 use crate::archive::{xyz_with_comment, ScanArchive, Session};
 use crate::poses::TablePose;
@@ -76,13 +76,12 @@ impl<'a> ModeExport<'a> {
 
     /// Every mode as one PDB model, if the input structures are known.
     pub fn allatom_pdb(&self) -> Option<String> {
-        let [a, b] = self.atoms.as_ref()?;
-        let a = a.place(&TablePose::a_pose());
+        let atoms = self.atoms.as_ref()?;
         let models: Vec<_> = self
             .modes
             .modes
             .iter()
-            .map(|mode| [a.clone(), b.place(&mode.pose.b_pose())])
+            .map(|mode| mode_atoms(atoms, &mode.pose))
             .collect();
         Some(pdb(&models))
     }
