@@ -77,6 +77,21 @@ impl DimerDiffusion {
         self.modes.get(k)
     }
 
+    /// The modes solved so far, by rank.
+    pub fn modes(&self) -> &[Result<ModeDiffusion, HydroError>] {
+        &self.modes
+    }
+
+    /// Mode `k`'s if solved without error.
+    pub fn solved(&self, k: usize) -> Option<&ModeDiffusion> {
+        self.mode(k)?.as_ref().ok()
+    }
+
+    /// Whether every step has run.
+    pub fn is_done(&self) -> bool {
+        self.monomers.len() == self.n_monomers && self.modes.len() == self.poses.len()
+    }
+
     fn solve_mode(&self, pose: &TablePose) -> Result<ModeDiffusion, HydroError> {
         let reference = self.monomers[0].clone()?;
         let [a, b] = mode_atoms(&self.atoms, pose);
@@ -146,7 +161,7 @@ mod tests {
     });
 
     fn solved_mode(d: &DimerDiffusion, k: usize) -> ModeDiffusion {
-        d.mode(k).unwrap().clone().unwrap()
+        *d.solved(k).unwrap()
     }
 
     /// A homodimer solves one monomer, then each mode once.
@@ -155,7 +170,9 @@ mod tests {
         let s = &*LYSOZYME;
         let n = s.modes.modes.len();
         let mut d = DimerDiffusion::new(&s.scan, &s.modes, s.atoms.clone()).unwrap();
+        assert!(!d.is_done());
         let steps: Vec<_> = std::iter::from_fn(|| d.step()).collect();
+        assert!(d.is_done());
         let expected: Vec<_> = (1..=n + 1).map(|i| (i, n + 1)).collect();
         assert_eq!(steps, expected);
         assert_eq!(d.monomers().len(), 1);
@@ -246,16 +263,22 @@ mod tests {
         );
     }
 
+    /// `modes` led by a pose that puts B exactly on A.
+    fn with_clash(modes: &Modes, scan: &ScanArchive) -> Modes {
+        let mut modes = modes.clone();
+        let mut clash = modes.modes[0].clone();
+        let twist = icotable::lookup::Lookup6D::twist(&scan.table);
+        let z = crate::Vector3::z();
+        clash.pose = TablePose::off_grid(twist, 0.0, 0.0, [z, -z]);
+        modes.modes.insert(0, clash);
+        modes
+    }
+
     /// A pose with B on top of A fails alone; the other modes still compute (I6).
     #[test]
     fn a_failing_mode_leaves_the_others() {
         let s = &*LYSOZYME;
-        let mut modes = s.modes.clone();
-        let mut clash = modes.modes[0].clone();
-        let twist = icotable::lookup::Lookup6D::twist(&s.scan.table);
-        let z = crate::Vector3::z();
-        clash.pose = TablePose::off_grid(twist, 0.0, 0.0, [z, -z]);
-        modes.modes.insert(0, clash);
+        let modes = with_clash(&s.modes, &s.scan);
         let d = DimerDiffusion::new(&s.scan, &modes, s.atoms.clone())
             .unwrap()
             .run();
@@ -265,5 +288,61 @@ mod tests {
             d.mode(0)
         );
         assert!((1..modes.modes.len()).all(|k| matches!(d.mode(k), Some(Ok(_)))));
+    }
+
+    const HEADER: &str = "rank,share/%,share_Ka/%,b2/Å³,n_poses,U/kT,R/Å,ω/°,ix,iy,iz,jx,jy,jz";
+
+    /// With diffusion, the CSV gains D_t, D_r and the ratio per mode; without,
+    /// it is today's.
+    #[test]
+    fn the_csv_gains_diffusion_columns() {
+        let s = &*LYSOZYME;
+        let plain = ModeExport::with_modes(&s.scan, s.modes.clone(), None);
+        assert_eq!(plain.csv().lines().next(), Some(HEADER));
+        let with_d =
+            ModeExport::with_modes(&s.scan, s.modes.clone(), None).with_diffusion(&s.diffusion);
+        let csv = with_d.csv();
+        assert_eq!(csv.lines().count(), plain.csv().lines().count());
+        let mut lines = csv.lines();
+        let header = format!("{HEADER},D_t/(Å²/ns),D_r/(1/ns),D_t/D_t1");
+        assert_eq!(lines.next(), Some(header.as_str()));
+        for ((k, row), plain_row) in lines.enumerate().zip(plain.csv().lines().skip(1)) {
+            let mode = solved_mode(&s.diffusion, k);
+            let expected = format!(
+                "{plain_row},{:.4},{:.4e},{:.4}",
+                mode.dimer.translation(),
+                mode.dimer.rotation(),
+                mode.relative
+            );
+            assert_eq!(row, expected);
+        }
+    }
+
+    /// A mode that failed keeps its row, with empty D cells.
+    #[test]
+    fn a_failed_mode_has_empty_diffusion_cells() {
+        let s = &*LYSOZYME;
+        let modes = with_clash(&s.modes, &s.scan);
+        let d = DimerDiffusion::new(&s.scan, &modes, s.atoms.clone())
+            .unwrap()
+            .run();
+        let csv = ModeExport::with_modes(&s.scan, modes, None)
+            .with_diffusion(&d)
+            .csv();
+        let rows: Vec<&str> = csv.lines().skip(1).collect();
+        assert!(rows[0].ends_with(",,,"), "{}", rows[0]);
+        assert!(!rows[1].ends_with(','), "{}", rows[1]);
+    }
+
+    /// Until every mode is solved, the CSV is the one without diffusion, so
+    /// a browser saving early writes no half-filled columns.
+    #[test]
+    fn an_unfinished_diffusion_adds_no_columns() {
+        let s = &*LYSOZYME;
+        let mut d = DimerDiffusion::new(&s.scan, &s.modes, s.atoms.clone()).unwrap();
+        d.step(); // the monomer only
+        let plain = ModeExport::with_modes(&s.scan, s.modes.clone(), None).csv();
+        let early = ModeExport::with_modes(&s.scan, s.modes.clone(), None).with_diffusion(&d);
+        assert_eq!(early.csv(), plain);
     }
 }

@@ -1,6 +1,7 @@
 //! Binding modes as files, shared by the CLI, session extracts and duello-web
 //! so that each saves the same bytes.
 
+use super::diffusion::{DimerDiffusion, ModeDiffusion};
 use super::{binding_modes, mode_atoms, ModeSpec, Modes};
 use crate::allatom::{pdb, AllAtom};
 use crate::archive::{xyz_with_comment, ScanArchive, Session};
@@ -12,6 +13,8 @@ pub struct ModeExport<'a> {
     scan: &'a ScanArchive,
     pub modes: Modes,
     atoms: Option<[AllAtom; 2]>,
+    /// Per mode; None for a mode that failed or isn't solved yet.
+    diffusion: Option<Vec<Option<ModeDiffusion>>>,
 }
 
 /// One file of a [`ModeExport`].
@@ -30,33 +33,72 @@ impl<'a> ModeExport<'a> {
     /// Reuses a ranking, as ranking walks the whole table. `modes` must come
     /// from `scan`.
     pub fn with_modes(scan: &'a ScanArchive, modes: Modes, atoms: Option<[AllAtom; 2]>) -> Self {
-        Self { scan, modes, atoms }
+        Self {
+            scan,
+            modes,
+            atoms,
+            diffusion: None,
+        }
+    }
+
+    /// Adds each mode's dimer D_t, D_r and D_t/D_t1 to the CSV, once
+    /// `diffusion` is done for these modes; a failed mode gets empty cells.
+    /// Before that the CSV is unchanged, never half-filled.
+    pub fn with_diffusion(mut self, diffusion: &DimerDiffusion) -> Self {
+        let n = self.modes.modes.len();
+        if diffusion.is_done() && diffusion.modes().len() == n {
+            self.diffusion = Some((0..n).map(|k| diffusion.solved(k).copied()).collect());
+        }
+        self
     }
 
     /// One row per mode, strongest first.
     pub fn csv(&self) -> String {
-        let header = "rank,share/%,share_Ka/%,b2/Å³,n_poses,U/kT,R/Å,ω/°,ix,iy,iz,jx,jy,jz";
-        let rows = (1..).zip(&self.modes.modes).map(|(rank, mode)| {
-            let [i, j] = mode.pose.directions();
-            let directions = i.iter().chain(j.iter()).map(|x| format!("{x:.3}"));
-            let fields = [
-                rank.to_string(),
-                format!("{:.2}", 100.0 * mode.share),
-                mode.association_share
-                    .map_or(String::new(), |s| format!("{:.2}", 100.0 * s)),
-                format!("{:.4e}", mode.b2),
-                mode.n_poses.to_string(),
-            ];
-            let fields = fields
-                .into_iter()
-                .chain(pose_columns(&mode.pose))
-                .chain(directions);
-            fields.collect::<Vec<_>>().join(",")
-        });
-        std::iter::once(header.to_string())
+        let mut header =
+            "rank,share/%,share_Ka/%,b2/Å³,n_poses,U/kT,R/Å,ω/°,ix,iy,iz,jx,jy,jz".to_string();
+        if self.diffusion.is_some() {
+            header.push_str(",D_t/(Å²/ns),D_r/(1/ns),D_t/D_t1");
+        }
+        let rows = (0..self.modes.modes.len()).map(|k| self.csv_row(k));
+        std::iter::once(header)
             .chain(rows)
             .map(|line| line + "\n")
             .collect()
+    }
+
+    fn csv_row(&self, k: usize) -> String {
+        let mode = &self.modes.modes[k];
+        let [i, j] = mode.pose.directions();
+        let directions = i.iter().chain(j.iter()).map(|x| format!("{x:.3}"));
+        let fields = [
+            (k + 1).to_string(),
+            format!("{:.2}", 100.0 * mode.share),
+            mode.association_share
+                .map_or(String::new(), |s| format!("{:.2}", 100.0 * s)),
+            format!("{:.4e}", mode.b2),
+            mode.n_poses.to_string(),
+        ];
+        let fields = fields
+            .into_iter()
+            .chain(pose_columns(&mode.pose))
+            .chain(directions)
+            .chain(self.diffusion_columns(k));
+        fields.collect::<Vec<_>>().join(",")
+    }
+
+    /// Mode `k`'s D columns: none without diffusion, empty if it has none.
+    fn diffusion_columns(&self, k: usize) -> Vec<String> {
+        let Some(per_mode) = &self.diffusion else {
+            return vec![];
+        };
+        match per_mode.get(k).copied().flatten() {
+            Some(d) => vec![
+                format!("{:.4}", d.dimer.translation()),
+                format!("{:.4e}", d.dimer.rotation()),
+                format!("{:.4}", d.relative),
+            ],
+            None => vec![String::new(); 3],
+        }
     }
 
     /// Both bodies' beads (Å) of the mode at `index` in [`Modes::modes`].

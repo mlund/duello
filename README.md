@@ -362,6 +362,8 @@ duello modes pair.duello.zip -1 protein.cif -o modes/
 
 It writes `modes.csv` (shares of the attraction and of K_a's _B2_ − _B2_ʳᵉᶠ, _B2_ term, pose count, _U_, _R_, ω and vertex directions; K_a shares may sum past 100 % as soft repulsion offsets attraction, and are empty without association), `modeNN_cg.xyz` with both bodies' beads and, given structures, `modes_allatom.pdb` with one model per mode, the molecules as chains A and B. Scans of XYZ input have no atoms, so only CG files. Sessions also carry these files under `twobody/modes/`.
 
+Given structures, each mode's dimer also gets its infinite-dilution diffusion: `modes.csv` gains `D_t/(Å²/ns)`, `D_r/(1/ns)` and `D_t/D_t1`, the dimer's _D_t_ over molecule 1's monomer (about 0.7–0.8 for two similar proteins), and the printed table ends with each monomer's _D_t_⁰. They come from hydrocrab's residue-bead model (6.1 Å, as Dynamic MC uses) in water at the scan's temperature, on the very atoms of `modes_allatom.pdb`. DLS, NMR or FCS see a population average of monomer and dimer, weighted by association, not the dimer alone. Without structures the columns are left out, and the reason is printed. Session extracts don't compute _D_, so their `modes.csv` has no _D_ columns.
+
 ## `duello diffusion` -- Rotational Diffusion
 
 > **Note:** This subcommand is experimental. Output format and methods may change in future releases.
