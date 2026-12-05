@@ -57,8 +57,7 @@ impl DimerDiffusion {
         } else {
             return None;
         }
-        let done = self.monomers.len() + self.modes.len();
-        Some((done, self.n_monomers + self.poses.len()))
+        Some(self.progress())
     }
 
     /// Every step at once, for the CLI.
@@ -85,6 +84,12 @@ impl DimerDiffusion {
     /// Mode `k`'s if solved without error.
     pub fn solved(&self, k: usize) -> Option<&ModeDiffusion> {
         self.mode(k)?.as_ref().ok()
+    }
+
+    /// (done, total) solves, for a progress display.
+    pub fn progress(&self) -> (usize, usize) {
+        let done = self.monomers.len() + self.modes.len();
+        (done, self.n_monomers + self.poses.len())
     }
 
     /// Whether every step has run.
@@ -171,8 +176,10 @@ mod tests {
         let n = s.modes.modes.len();
         let mut d = DimerDiffusion::new(&s.scan, &s.modes, s.atoms.clone()).unwrap();
         assert!(!d.is_done());
+        assert_eq!(d.progress(), (0, n + 1));
         let steps: Vec<_> = std::iter::from_fn(|| d.step()).collect();
         assert!(d.is_done());
+        assert_eq!(d.progress(), (n + 1, n + 1));
         let expected: Vec<_> = (1..=n + 1).map(|i| (i, n + 1)).collect();
         assert_eq!(steps, expected);
         assert_eq!(d.monomers().len(), 1);
