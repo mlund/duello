@@ -5,8 +5,10 @@ use anyhow::{Context, Result};
 use duello::allatom::AllAtom;
 use duello::archive::ScanArchive;
 use duello::bundle::Bundle;
+use duello::hydro;
+use duello::modes::diffusion::DimerDiffusion;
 use duello::modes::export::{atom_pair, is_mode_file, session_atoms, ModeExport};
-use duello::modes::ModeSpec;
+use duello::modes::{BindingMode, ModeSpec, Modes};
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -45,9 +47,27 @@ pub fn run_modes(args: &ModesArgs) -> Result<()> {
         max_modes: args.modes,
     };
     let atoms = all_atoms(args, &bundle, scan)?;
-    let export = ModeExport::new(scan, spec, atoms);
-    print_table(&export);
+    let mut export = ModeExport::new(scan, spec, atoms.clone());
+    let diffusion = dimer_diffusion(scan, &export.modes, atoms);
+    if let Ok(d) = &diffusion {
+        export = export.with_diffusion(d);
+    }
+    print_table(&export, diffusion.as_ref().ok());
+    print_diffusion_footer(&diffusion, scan.settings.temperature);
     write_files(&export, &args.output)
+}
+
+/// Every mode's dimer D, or why there is none; never fails the command.
+fn dimer_diffusion(
+    scan: &ScanArchive,
+    modes: &Modes,
+    atoms: Option<[AllAtom; 2]>,
+) -> Result<DimerDiffusion, String> {
+    let atoms =
+        atoms.ok_or("dimer diffusion needs the scanned structures: give --mol1 (and --mol2)")?;
+    DimerDiffusion::new(scan, modes, atoms)
+        .map(DimerDiffusion::run)
+        .map_err(|e| format!("no dimer diffusion: {e}"))
 }
 
 /// Given inputs win over the session's own and, unlike those, must fit the
@@ -66,24 +86,18 @@ fn all_atoms(
     atom_pair([(&a, &args.chain), (b, &args.chain)], scan).map(Some)
 }
 
-fn print_table(export: &ModeExport) {
+fn print_table(export: &ModeExport, diffusion: Option<&DimerDiffusion>) {
     let modes = &export.modes;
-    println!(
+    let mut header = format!(
         "{:>4} {:>7} {:>8} {:>10} {:>9} {:>8} {:>6}",
         "mode", "share/%", "of Ka/%", "B₂/Å³", "poses", "U/kT", "R/Å"
     );
-    for (rank, m) in (1..).zip(&modes.modes) {
-        let ka = m
-            .association_share
-            .map_or("–".into(), |s| format!("{:.1}", 100.0 * s));
-        println!(
-            "{rank:>4} {:>7.1} {ka:>8} {:>10.3e} {:>9} {:>8.2} {:>6.1}",
-            100.0 * m.share,
-            m.b2,
-            m.n_poses,
-            m.pose.energy,
-            m.pose.r
-        );
+    if diffusion.is_some() {
+        header += &format!(" {:>11} {:>9} {:>6}", "D_t/(Å²/ns)", "D_r/ns⁻¹", "×mol1");
+    }
+    println!("{header}");
+    for (k, m) in modes.modes.iter().enumerate() {
+        println!("{}{}", mode_cells(k, m), diffusion_cells(diffusion, k));
     }
     let explained: f64 = modes.modes.iter().map(|m| m.share).sum();
     println!(
@@ -98,6 +112,62 @@ fn print_table(export: &ModeExport) {
             "and {:.0}% of K_a's B₂ − B₂ʳᵉᶠ, which soft repulsion offsets, so it can pass 100%",
             100.0 * ka
         );
+    }
+}
+
+fn mode_cells(k: usize, m: &BindingMode) -> String {
+    let ka = m
+        .association_share
+        .map_or("–".into(), |s| format!("{:.1}", 100.0 * s));
+    format!(
+        "{:>4} {:>7.1} {ka:>8} {:>10.3e} {:>9} {:>8.2} {:>6.1}",
+        k + 1,
+        100.0 * m.share,
+        m.b2,
+        m.n_poses,
+        m.pose.energy,
+        m.pose.r
+    )
+}
+
+/// Mode `k`'s D_t, D_r and ratio; dashes if it failed, nothing without
+/// diffusion.
+fn diffusion_cells(diffusion: Option<&DimerDiffusion>, k: usize) -> String {
+    match diffusion.map(|d| d.solved(k)) {
+        None => String::new(),
+        Some(Some(m)) => format!(
+            " {:>11.3} {:>9.5} {:>6.3}",
+            m.dimer.translation(),
+            m.dimer.rotation(),
+            m.relative
+        ),
+        Some(_) => format!(" {:>11} {:>9} {:>6}", "–", "–", "–"),
+    }
+}
+
+/// The monomers and the model, or why there is no diffusion; failed modes
+/// are named, since their row only shows dashes.
+fn print_diffusion_footer(diffusion: &Result<DimerDiffusion, String>, temperature: f64) {
+    let d = match diffusion {
+        Ok(d) => d,
+        Err(why) => return println!("– {why}"),
+    };
+    let monomers: Vec<String> = (1..)
+        .zip(d.monomers())
+        .map(|(i, m)| match m {
+            Ok(m) => format!("{:.3} Å²/ns (molecule {i})", m.translation()),
+            Err(e) => format!("– (molecule {i}: {e})"),
+        })
+        .collect();
+    println!(
+        "Monomer D_t⁰ {}; infinite dilution, {}, water at {temperature:.2} K",
+        monomers.join(", "),
+        hydro::MODEL
+    );
+    for (k, mode) in d.modes().iter().enumerate() {
+        if let Err(e) = mode {
+            println!("Mode {}: {e}", k + 1);
+        }
     }
 }
 

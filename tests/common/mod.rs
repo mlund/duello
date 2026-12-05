@@ -26,11 +26,13 @@ pub fn duello(dir: &Path) -> Command {
     cmd
 }
 
-pub fn run(cmd: &mut Command) {
+/// Runs to success; its stdout.
+pub fn run(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "duello failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8(out.stdout).unwrap()
 }
