@@ -23,6 +23,7 @@ pub mod contact;
 pub mod diffusion;
 pub mod dmc;
 pub mod energy;
+pub mod hydro;
 pub mod icoscan;
 pub mod modes;
 pub mod molecule;

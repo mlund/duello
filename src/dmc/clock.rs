@@ -4,8 +4,8 @@
 //! for translation and for the rotation vector, so a sweep is δt of physical
 //! time. Fixed for a whole run; there is no tuner.
 
-use super::hydro::Diffusion;
 use super::{positive, DynamicsError};
+use crate::hydro::Diffusion;
 
 /// Default σ_t, Å: small next to protein contacts, yet few sweeps per ns.
 const DEFAULT_TRANSLATION_SIGMA: f64 = 0.5;

@@ -7,7 +7,7 @@
 
 use super::tests::{gpu, mean_3se, spaced_frame};
 use super::*;
-use crate::dmc::hydro::Diffusion;
+use crate::hydro::Diffusion;
 use crate::nbody::bench::archive;
 use std::time::Instant;
 
