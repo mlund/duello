@@ -225,14 +225,9 @@ mod tests {
 
     /// The test archive with 2CDS as its scanned body, at 298.15 K.
     fn lysozyme() -> (ScanArchive, StructureFile) {
-        use crate::backend::test_support::{example_path, scanned_body};
-        let path = example_path("2CDS.cif");
-        let file = StructureFile {
-            name: "2CDS.cif".into(),
-            contents: std::fs::read(&path).unwrap(),
-            chains: vec![],
-        };
-        let body = scanned_body(crate::system::Source::File(&path), &file.chains);
+        use crate::backend::test_support::{example_path, scanned_body, structure_file};
+        let file = structure_file("2CDS.cif");
+        let body = scanned_body(crate::system::Source::File(&example_path("2CDS.cif")), &[]);
         let mut archive = archive(true, &["X"]);
         archive.bodies = [body.clone(), body];
         (archive, file)
@@ -261,13 +256,8 @@ mod tests {
 
     #[test]
     fn another_molecule_is_a_mismatch() {
-        use crate::backend::test_support::example_path;
         let (archive, _) = lysozyme();
-        let other = StructureFile {
-            name: "7KTZ.pdb".into(),
-            contents: std::fs::read(example_path("7KTZ.pdb")).unwrap(),
-            chains: vec![],
-        };
+        let other = crate::backend::test_support::structure_file("7KTZ.pdb");
         let r = reference(&archive, Some(&other), &DynamicSpec::default());
         assert!(
             matches!(r, Err(DynamicsError::StructureMismatch(_))),

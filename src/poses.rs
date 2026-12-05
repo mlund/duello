@@ -201,12 +201,13 @@ pub(crate) mod tests {
     const PLANTED: f64 = -20.0; // kJ/mol
     pub(crate) const ISOTROPIC: f64 = -30.0; // kJ/mol
 
-    /// Smooth energies with one deep state at R = 6 Å, ω-bin 2, vertices (3, 7).
-    fn planted_table(archive: &ScanArchive) -> Table6DAdaptive<f32> {
+    /// Smooth energies with one deep state at R-bin 1 (rmin + dr), ω-bin 2,
+    /// vertices (3, 7), and an isotropic slab at rmin.
+    pub(crate) fn planted_table(archive: &ScanArchive) -> Table6DAdaptive<f32> {
         let s = &archive.settings;
         let step = omega_step(s.subdivision, s.max_ndiv);
         let beta = 1.0 / crate::thermal_energy(s.temperature);
-        let mut builder = AdaptiveBuilder::new(5.0, 7.0, 1.0, step, s.max_ndiv, 1e-9, beta);
+        let mut builder = AdaptiveBuilder::new(s.rmin, s.rmax, s.dr, step, s.max_ndiv, 1e-9, beta);
         for ri in 0..builder.n_r() {
             let verts = builder.vertex_directions(builder.current_level()).to_vec();
             let n_v = verts.len();

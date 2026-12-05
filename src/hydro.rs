@@ -103,9 +103,11 @@ pub struct Solvent {
 impl Solvent {
     /// `temperature` 200–500 K; `viscosity` 10 µPa·s to 10 Pa·s.
     pub fn new(temperature: f64, viscosity: f64) -> Result<Self, HydroError> {
+        let viscosity = checked_viscosity(viscosity)?;
+        let temperature = within("temperature (K)", temperature, 200.0, 500.0)?;
         Ok(Self {
-            temperature: within("temperature (K)", temperature, 200.0, 500.0)?,
-            viscosity: checked_viscosity(viscosity)?,
+            temperature,
+            viscosity,
         })
     }
 
@@ -272,6 +274,28 @@ pub(crate) fn positive(what: &'static str, value: f64) -> Result<f64, HydroError
     }
 }
 
+/// hydrocrab on its own PDB parse: an oracle independent of our atom
+/// mapping. Bead size and units restated on purpose, so a wrong constant
+/// fails.
+#[cfg(test)]
+pub(crate) fn reference_from_pdb(pdb: &str, solvent: &Solvent) -> Diffusion {
+    let structure = hydrocrab::Structure::from_pdb(pdb).unwrap();
+    let conditions = hydrocrab::Conditions {
+        temperature: solvent.temperature,
+        viscosity: solvent.viscosity,
+        molar_mass: 25.0,
+        specific_volume: 0.73e-3,
+        solvent_density: 997.0,
+    };
+    let model = hydrocrab::Model::beads(hydrocrab::Primary::Residues, 6.1e-10);
+    let p = hydrocrab::compute(&structure, &model, &conditions, &Default::default()).unwrap();
+    Diffusion::new(
+        p.translational_diffusion * 1e11,
+        p.rotational_diffusion * 1e-9,
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,25 +313,6 @@ mod tests {
         (text, atoms)
     }
 
-    /// hydrocrab on its own PDB parse; bead size and units restated on
-    /// purpose, so a wrong constant fails.
-    fn hydrocrab_on(pdb: &str, temperature: f64, viscosity: f64) -> (f64, f64) {
-        let structure = hydrocrab::Structure::from_pdb(pdb).unwrap();
-        let conditions = hydrocrab::Conditions {
-            temperature,
-            viscosity,
-            molar_mass: 25.0,
-            specific_volume: 0.73e-3,
-            solvent_density: 997.0,
-        };
-        let model = hydrocrab::Model::beads(hydrocrab::Primary::Residues, 6.1e-10);
-        let p = hydrocrab::compute(&structure, &model, &conditions, &Default::default()).unwrap();
-        (
-            p.translational_diffusion * 1e11,
-            p.rotational_diffusion * 1e-9,
-        )
-    }
-
     /// Our atoms (cgkitten's parse, frame shift, name mapping) give what
     /// hydrocrab's own PDB reader gives.
     #[test]
@@ -315,9 +320,13 @@ mod tests {
         let (text, atoms) = chymotrypsinogen();
         let solvent = Solvent::new(293.15, 1.002e-3).unwrap();
         let ours = diffusion(&[atoms.atoms()], &solvent).unwrap();
-        let (d_t, d_r) = hydrocrab_on(&text, 293.15, 1.002e-3);
-        approx::assert_relative_eq!(ours.translation(), d_t, max_relative = 1e-9);
-        approx::assert_relative_eq!(ours.rotation(), d_r, max_relative = 1e-9);
+        let expected = reference_from_pdb(&text, &solvent);
+        approx::assert_relative_eq!(
+            ours.translation(),
+            expected.translation(),
+            max_relative = 1e-9
+        );
+        approx::assert_relative_eq!(ours.rotation(), expected.rotation(), max_relative = 1e-9);
     }
 
     /// Rigidly moved copies of `atoms`.
@@ -337,9 +346,13 @@ mod tests {
         let solvent = Solvent::new(298.15, 0.89e-3).unwrap();
         let ours = diffusion(&[atoms.atoms(), &copy], &solvent).unwrap();
         let dimer = crate::allatom::pdb(&[[atoms.atoms().to_vec(), copy]]);
-        let (d_t, d_r) = hydrocrab_on(&dimer, 298.15, 0.89e-3);
-        approx::assert_relative_eq!(ours.translation(), d_t, max_relative = 1e-9);
-        approx::assert_relative_eq!(ours.rotation(), d_r, max_relative = 1e-9);
+        let expected = reference_from_pdb(&dimer, &solvent);
+        approx::assert_relative_eq!(
+            ours.translation(),
+            expected.translation(),
+            max_relative = 1e-9
+        );
+        approx::assert_relative_eq!(ours.rotation(), expected.rotation(), max_relative = 1e-9);
     }
 
     /// D is frame-free: rotating and shifting the whole dimer changes nothing.
@@ -401,6 +414,8 @@ mod tests {
             (298.15, f64::MIN_POSITIVE, "viscosity (Pa·s)"),
             (f64::NAN, 1e-3, "temperature (K)"),
             (f64::MAX, 1e-3, "temperature (K)"),
+            // η is what a user sets; the temperature comes with the scan.
+            (600.0, 0.0, "viscosity (Pa·s)"),
         ] {
             let r = Solvent::new(t, eta);
             assert!(

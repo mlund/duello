@@ -4,8 +4,10 @@
 //! the attraction can be ranked instead of guessed from its energy alone.
 
 mod cluster;
+pub mod diffusion;
 pub mod export;
 
+use crate::allatom::AllAtom;
 use crate::archive::ScanArchive;
 use crate::poses::{keep_least, r_at, ByKey, TablePose};
 use crate::virial::{mayer, shell};
@@ -59,6 +61,15 @@ pub struct Modes {
     /// The table's B₂ − B₂ʳᵉᶠ (Å³), the denominator of each mode's share of
     /// K_a; None where the pair barely or doesn't associate.
     pub association: Option<f64>,
+}
+
+/// Both molecules' atoms in `pose`: what the all-atom export writes and
+/// hydrodynamics sees (one placement, so they can't drift apart).
+pub(crate) fn mode_atoms(atoms: &[AllAtom; 2], pose: &TablePose) -> [Vec<cgkitten::Atom>; 2] {
+    [
+        atoms[0].place(&TablePose::a_pose()),
+        atoms[1].place(&pose.b_pose()),
+    ]
 }
 
 /// The poses that carry the attraction in `archive`'s B₂, as binding modes.
