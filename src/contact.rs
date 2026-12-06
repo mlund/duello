@@ -546,7 +546,9 @@ impl ScanArchive {
     }
 
     /// The scan table with `cosolute`'s contact energy added per pose; the
-    /// table itself when the cosolute is off. Logs the term's caveats.
+    /// table itself when the cosolute is off. Quiet, as results such as
+    /// binding modes are derived again on every session save; commands
+    /// report the term once with [`log_cosolute`](Self::log_cosolute).
     ///
     /// # Errors
     /// If the cosolute is on but the scan has no contact table.
@@ -554,16 +556,23 @@ impl ScanArchive {
         let Some(contact) = self.contact_for(cosolute)? else {
             return Ok(Cow::Borrowed(&self.table));
         };
-        log::info!("Cosolute contact term: {cosolute}");
-        for warning in self.contact_warnings(cosolute) {
-            log::warn!("{warning}");
-        }
         let temperature = self.settings.temperature;
         Ok(Cow::Owned(contact.merged(
             &self.table,
             cosolute,
             temperature,
         )?))
+    }
+
+    /// The term and its caveats, once per command or run; nothing when off.
+    pub fn log_cosolute(&self, cosolute: CosoluteContact) {
+        if !cosolute.is_active() {
+            return;
+        }
+        log::info!("Cosolute contact term: {cosolute}");
+        for warning in self.contact_warnings(cosolute) {
+            log::warn!("{warning}");
+        }
     }
 
     /// The caveats of `cosolute` on this scan: [`contact_warning`](Self::contact_warning)
@@ -751,12 +760,12 @@ mod tests {
 }
 
 #[cfg(test)]
-mod thermodynamics_tests {
+pub(crate) mod thermodynamics_tests {
     use super::*;
     use crate::archive::tests::archive;
 
     /// The fixture archive with area `a` at every pose of its first R-bin.
-    fn with_area(a: f64) -> ScanArchive {
+    pub(crate) fn with_area(a: f64) -> ScanArchive {
         let mut archive = archive();
         let table = ContactTable::tabulate(
             &archive.table,

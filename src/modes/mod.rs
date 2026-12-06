@@ -9,6 +9,7 @@ pub mod export;
 
 use crate::allatom::AllAtom;
 use crate::archive::ScanArchive;
+use crate::contact::CosoluteContact;
 use crate::poses::{keep_least, r_at, ByKey, TablePose};
 use crate::virial::{mayer, shell};
 use crate::Table6DAdaptive;
@@ -16,12 +17,15 @@ use cluster::Founders;
 use icotable::{MeshLevel, SlabResolution};
 use std::collections::BinaryHeap;
 
-/// How finely poses are told apart, and how many modes to keep.
+/// How finely poses are told apart, how many modes to keep, and the
+/// cosolute whose contact energy the poses carry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModeSpec {
     /// Poses whose B beads lie within this RMSD (Å) are one mode.
     pub rmsd: f64,
     pub max_modes: usize,
+    /// Off by default; on, it needs a scan made with `--contact`.
+    pub cosolute: CosoluteContact,
 }
 
 impl Default for ModeSpec {
@@ -29,6 +33,17 @@ impl Default for ModeSpec {
         Self {
             rmsd: 4.0,
             max_modes: 10,
+            cosolute: CosoluteContact::default(),
+        }
+    }
+}
+
+impl ModeSpec {
+    /// The default grouping and count, with `cosolute`'s contact energy.
+    pub fn with_cosolute(cosolute: CosoluteContact) -> Self {
+        Self {
+            cosolute,
+            ..Self::default()
         }
     }
 }
@@ -73,26 +88,44 @@ pub(crate) fn mode_atoms(atoms: &[AllAtom; 2], pose: &TablePose) -> [Vec<cgkitte
 }
 
 /// The poses that carry the attraction in `archive`'s B₂, as binding modes.
-pub fn binding_modes(archive: &ScanArchive, spec: ModeSpec) -> Modes {
-    clustered(archive, spec, MAX_CANDIDATES)
+///
+/// # Errors
+/// If `spec` has a cosolute and the scan has no contact areas for it.
+pub fn binding_modes(archive: &ScanArchive, spec: ModeSpec) -> anyhow::Result<Modes> {
+    let ranked = Ranked::new(archive, spec.cosolute)?;
+    Ok(clustered(&ranked, spec, MAX_CANDIDATES))
+}
+
+/// A scan as modes see it: its table carries the cosolute's contact energy,
+/// if one is on, so modes and the shown PMF agree.
+pub(crate) struct Ranked<'a> {
+    scan: &'a ScanArchive,
+    table: std::borrow::Cow<'a, Table6DAdaptive<f32>>,
+}
+
+impl<'a> Ranked<'a> {
+    pub(crate) fn new(scan: &'a ScanArchive, cosolute: CosoluteContact) -> anyhow::Result<Self> {
+        let table = scan.table_with(cosolute)?;
+        Ok(Self { scan, table })
+    }
 }
 
 /// [`binding_modes`] with the seed count as a parameter, so tests can make
 /// the cap bite on small tables.
-fn clustered(archive: &ScanArchive, spec: ModeSpec, max_candidates: usize) -> Modes {
-    let strongest = Strongest::of(archive, max_candidates);
+fn clustered(ranked: &Ranked, spec: ModeSpec, max_candidates: usize) -> Modes {
+    let strongest = Strongest::of(ranked, max_candidates);
     let attractive_b2 = strongest.total;
-    let association = strongest.association(archive);
-    let homodimer = archive.settings.homo_dimer;
-    let mut founders = Founders::new(&archive.bodies, homodimer, spec.rmsd);
+    let association = strongest.association(ranked);
+    let homodimer = ranked.scan.settings.homo_dimer;
+    let mut founders = Founders::new(&ranked.scan.bodies, homodimer, spec.rmsd);
     for ByKey(_, state) in strongest.covering() {
-        founders.found_if_new(state.pose(archive));
+        founders.found_if_new(state.pose(ranked));
     }
     let mut families = founders.freeze();
     // Every attractive state joins, seeds too, so shares count the whole table.
-    contributions(archive, |Term { c, state }| {
+    contributions(ranked, |Term { c, state }| {
         if let Some(state) = state.filter(|_| c < 0.0) {
-            families.join(&state.pose(archive).b_pose(), c);
+            families.join(&state.pose(ranked).b_pose(), c);
         }
     });
     let mut modes = families.into_modes();
@@ -131,10 +164,10 @@ struct Strongest {
 }
 
 impl Strongest {
-    fn of(archive: &ScanArchive, max_candidates: usize) -> Self {
+    fn of(ranked: &Ranked, max_candidates: usize) -> Self {
         let (mut total, mut all, mut oriented) = (0.0, 0.0, 0.0);
         let mut kept = BinaryHeap::with_capacity(max_candidates);
-        contributions(archive, |Term { c, state }| {
+        contributions(ranked, |Term { c, state }| {
             all += c;
             if c < 0.0 {
                 total += c;
@@ -154,15 +187,15 @@ impl Strongest {
     }
 
     /// The table's own B₂ (Å³): the hard core plus every state's term.
-    fn table_b2(&self, archive: &ScanArchive) -> f64 {
-        crate::virial::hardsphere(archive.virial.sigma()) + self.all
+    fn table_b2(&self, ranked: &Ranked) -> f64 {
+        crate::virial::hardsphere(ranked.scan.virial.sigma()) + self.all
     }
 
     /// The table's B₂ − B₂ʳᵉᶠ (Å³), which sets K_a, if attractive enough for
     /// shares of it to mean something: at least 1 % of the attraction (both
     /// negative, hence "below").
-    fn association(&self, archive: &ScanArchive) -> Option<f64> {
-        let excess = self.table_b2(archive) - archive.virial.reference();
+    fn association(&self, ranked: &Ranked) -> Option<f64> {
+        let excess = self.table_b2(ranked) - ranked.scan.virial.reference();
         (excess < 0.01 * self.total).then_some(excess)
     }
 
@@ -197,10 +230,10 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn pose(&self, archive: &ScanArchive) -> TablePose {
+    fn pose(&self, ranked: &Ranked) -> TablePose {
         TablePose::at(
-            &archive.table,
-            &archive.settings,
+            &ranked.table,
+            &ranked.scan.settings,
             self.ri,
             self.k,
             self.energy,
@@ -210,11 +243,12 @@ impl State {
 
 /// Visits every state's B₂ term at R ≥ σ, so that 2πσ³/3 + Σc is the table's
 /// B₂. A visitor rather than a list, as there may be ~10⁸ states.
-pub(crate) fn contributions(archive: &ScanArchive, mut visit: impl FnMut(Term)) {
-    let table = &archive.table;
-    let beta = 1.0 / crate::thermal_energy(archive.settings.temperature);
+pub(crate) fn contributions(ranked: &Ranked, mut visit: impl FnMut(Term)) {
+    let table = &*ranked.table;
+    let (settings, sigma) = (&ranked.scan.settings, ranked.scan.virial.sigma());
+    let beta = 1.0 / crate::thermal_energy(settings.temperature);
     for ri in 0..table.n_r {
-        if let Some(shell) = shell(r_at(table, ri), table.dr, archive.virial.sigma()) {
+        if let Some(shell) = shell(r_at(table, ri), table.dr, sigma) {
             r_bin(table, ri, shell, beta, &mut visit);
         }
     }
@@ -300,7 +334,8 @@ fn mesh_terms(
 /// The table's own B₂ (Å³), as the shares see it.
 #[cfg(test)]
 pub(crate) fn table_b2(archive: &ScanArchive) -> f64 {
-    Strongest::of(archive, 1).table_b2(archive)
+    let ranked = Ranked::new(archive, CosoluteContact::default()).unwrap();
+    Strongest::of(&ranked, 1).table_b2(&ranked)
 }
 
 #[cfg(test)]
@@ -308,6 +343,7 @@ mod tests {
     use super::cluster::seen_from;
     use super::*;
     use crate::archive::tests::archive;
+    use crate::contact::CosoluteContact;
     use crate::icoscan::omega_step;
     use crate::virial::{hardsphere, VirialCoeff};
     use crate::AdaptiveBuilder;
@@ -365,7 +401,10 @@ mod tests {
     fn b2_from_terms(archive: &ScanArchive) -> f64 {
         let core = hardsphere(archive.virial.sigma());
         let mut sum = 0.0;
-        contributions(archive, |t| sum += t.c);
+        contributions(
+            &Ranked::new(archive, CosoluteContact::default()).unwrap(),
+            |t| sum += t.c,
+        );
         core + sum
     }
 
@@ -464,10 +503,12 @@ mod tests {
     #[test]
     fn a_modes_share_of_ka_uses_b2_beyond_the_reference() {
         let mut archive = crate::poses::tests::planted_archive();
-        let attraction = binding_modes(&archive, ModeSpec::default()).attractive_b2;
+        let attraction = binding_modes(&archive, ModeSpec::default())
+            .unwrap()
+            .attractive_b2;
         let b2 = table_b2(&archive);
         archive.virial = archive.virial.clone().with_reference(b2 - 2.0 * attraction);
-        let modes = binding_modes(&archive, ModeSpec::default());
+        let modes = binding_modes(&archive, ModeSpec::default()).unwrap();
         let mode = &modes.modes[0];
         assert_relative_eq!(
             mode.association_share.unwrap(),
@@ -475,7 +516,7 @@ mod tests {
             max_relative = 1e-9
         );
         archive.virial = archive.virial.clone().with_reference(b2 - 1.0);
-        let modes = binding_modes(&archive, ModeSpec::default());
+        let modes = binding_modes(&archive, ModeSpec::default()).unwrap();
         assert!(modes.modes[0].association_share.is_none());
     }
 
@@ -485,7 +526,7 @@ mod tests {
         let core = hardsphere(5.0);
         let wall = 2.0 * std::f64::consts::PI * 5.0_f64.powi(2) / archive.table.n_omega as f64;
         let expected = expected_b2(&archive, walled) - core - wall;
-        let modes = binding_modes(&archive, ModeSpec::default());
+        let modes = binding_modes(&archive, ModeSpec::default()).unwrap();
         assert_relative_eq!(modes.attractive_b2, expected, max_relative = 1e-5);
     }
 
@@ -523,7 +564,7 @@ mod tests {
     fn distant_wells_are_separate_modes_ranked_by_b2() {
         let far = opposite(3);
         let archive = archive_with(wells(&[(0, 3, 7, -15.0), (0, far, 7, -20.0)]));
-        let modes = binding_modes(&archive, ModeSpec::default());
+        let modes = binding_modes(&archive, ModeSpec::default()).unwrap();
 
         assert_eq!(modes.modes.len(), 2);
         let [deep, shallow] = [&modes.modes[0], &modes.modes[1]];
@@ -542,11 +583,84 @@ mod tests {
         );
     }
 
+    /// `archive` with contact area `area` (Å²) wherever B sits towards vertex
+    /// `v`, and none elsewhere.
+    fn with_contact_towards(mut archive: ScanArchive, v: usize, area: f64) -> ScanArchive {
+        use crate::contact::{every_pose, ContactSettings, ContactTable};
+        let builder = builder(&archive);
+        let toward = Vector3::from(builder.vertex_directions(builder.current_level())[v]);
+        let table = ContactTable::tabulate(
+            &archive.table,
+            every_pose(1),
+            0.0,
+            ContactSettings::default(),
+            None,
+            move |pose| {
+                let at = pose.place(&Vector3::zeros()).normalize();
+                if at.dot(&toward) > 0.99 {
+                    area
+                } else {
+                    0.0
+                }
+            },
+        );
+        archive.contact = Some(table.unwrap());
+        archive
+    }
+
+    fn cosolute(epsilon: f64) -> ModeSpec {
+        ModeSpec::with_cosolute(CosoluteContact::new(epsilon, 1.0).unwrap())
+    }
+
+    // The shown PMF includes −ε·C₃·A, so the modes that carry it must too:
+    // 0.01·1000 Å² deepens the −15 kJ/mol well past the −20 one.
+    #[test]
+    fn an_attractive_cosolute_ranks_contact_poses_first() {
+        let far = opposite(3);
+        let archive = with_contact_towards(
+            archive_with(wells(&[(0, 3, 7, -15.0), (0, far, 7, -20.0)])),
+            3,
+            1000.0,
+        );
+        let modes = binding_modes(&archive, cosolute(0.01)).unwrap();
+        let top = &modes.modes[0].pose;
+        assert_relative_eq!(top.energy * kt(&archive), -25.0, max_relative = 1e-5);
+        assert_relative_eq!(
+            top.directions()[0]
+                .normalize()
+                .dot(&Vector3::from(builder(&archive).vertex_directions(1)[3])),
+            1.0,
+            max_relative = 1e-9
+        );
+    }
+
+    #[test]
+    fn an_inactive_cosolute_leaves_the_modes_as_scanned() {
+        let far = opposite(3);
+        let scanned = archive_with(wells(&[(0, 3, 7, -15.0), (0, far, 7, -20.0)]));
+        let with_table = with_contact_towards(scanned.clone(), 3, 1000.0);
+        let b2 = |a: &ScanArchive, spec| {
+            let modes = binding_modes(a, spec).unwrap();
+            modes.modes.iter().map(|m| m.b2).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            b2(&with_table, cosolute(0.0)),
+            b2(&scanned, ModeSpec::default())
+        );
+    }
+
+    #[test]
+    fn a_cosolute_needs_a_scan_with_contact_areas() {
+        let archive = archive_with(wells(&[(0, 3, 7, -15.0)]));
+        let err = binding_modes(&archive, cosolute(0.01)).unwrap_err();
+        assert!(err.to_string().contains("--contact"), "{err}");
+    }
+
     #[test]
     fn poses_within_the_rmsd_merge_into_their_strongest() {
         // Same orientation one R-bin apart, so B's beads shift by exactly 1 Å.
         let archive = archive_with(wells(&[(0, 3, 7, -20.0), (1, 3, 7, -15.0)]));
-        let merged = binding_modes(&archive, ModeSpec::default());
+        let merged = binding_modes(&archive, ModeSpec::default()).unwrap();
         let [mode] = merged.modes.as_slice() else {
             panic!("expected one mode, got {}", merged.modes.len());
         };
@@ -558,13 +672,17 @@ mod tests {
             rmsd: 0.5,
             ..ModeSpec::default()
         };
-        assert_eq!(binding_modes(&archive, tight).modes.len(), 2);
+        assert_eq!(binding_modes(&archive, tight).unwrap().modes.len(), 2);
     }
 
     #[test]
     fn poses_beyond_the_candidate_cap_still_join_their_mode() {
         let archive = archive_with(wells(&[(0, 3, 7, -20.0), (1, 3, 7, -15.0)]));
-        let modes = clustered(&archive, ModeSpec::default(), 1);
+        let modes = clustered(
+            &Ranked::new(&archive, CosoluteContact::default()).unwrap(),
+            ModeSpec::default(),
+            1,
+        );
         let [mode] = modes.modes.as_slice() else {
             panic!("expected one mode, got {}", modes.modes.len());
         };
@@ -625,7 +743,7 @@ mod tests {
         assert_relative_eq!(terms, reported, max_relative = 0.01);
 
         let start = std::time::Instant::now();
-        let modes = binding_modes(&archive, ModeSpec::default());
+        let modes = binding_modes(&archive, ModeSpec::default()).unwrap();
         println!("{:?} for {} modes", start.elapsed(), modes.modes.len());
         for m in &modes.modes {
             let (share, u, r) = (100.0 * m.share, m.pose.energy, m.pose.r);

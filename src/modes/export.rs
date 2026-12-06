@@ -26,8 +26,10 @@ pub struct ModeFile {
 }
 
 impl<'a> ModeExport<'a> {
-    pub fn new(scan: &'a ScanArchive, spec: ModeSpec, atoms: Option<[AllAtom; 2]>) -> Self {
-        Self::with_modes(scan, binding_modes(scan, spec), atoms)
+    /// # Errors
+    /// If `spec` has a cosolute and the scan has no contact areas for it.
+    pub fn new(scan: &'a ScanArchive, spec: ModeSpec, atoms: Option<[AllAtom; 2]>) -> Result<Self> {
+        Ok(Self::with_modes(scan, binding_modes(scan, spec)?, atoms))
     }
 
     /// Reuses a ranking, as ranking walks the whole table. `modes` must come
@@ -234,7 +236,7 @@ mod tests {
     #[test]
     fn an_existing_ranking_exports_the_same_files() {
         let scan = planted_archive();
-        let fresh = ModeExport::new(&scan, ModeSpec::default(), None);
+        let fresh = ModeExport::new(&scan, ModeSpec::default(), None).unwrap();
         assert!(!fresh.modes.modes.is_empty(), "the fixture should attract");
         let reused = ModeExport::with_modes(&scan, fresh.modes.clone(), None);
         assert_eq!(reused.csv(), fresh.csv());
@@ -245,7 +247,7 @@ mod tests {
     #[test]
     fn each_file_is_named_by_what_it_holds() {
         let scan = planted_archive();
-        let export = ModeExport::new(&scan, ModeSpec::default(), None);
+        let export = ModeExport::new(&scan, ModeSpec::default(), None).unwrap();
         assert_eq!(export.csv_file().name, "modes.csv");
         assert_eq!(
             export.cg_file(0).map(|f| f.name),
@@ -264,7 +266,9 @@ mod tests {
         let mut scan = planted_archive();
         let b2 = crate::modes::table_b2(&scan);
         scan.virial = scan.virial.clone().with_reference(b2 - 1.0);
-        let csv = ModeExport::new(&scan, ModeSpec::default(), None).csv();
+        let csv = ModeExport::new(&scan, ModeSpec::default(), None)
+            .unwrap()
+            .csv();
         let mut lines = csv.lines();
         let header: Vec<&str> = lines.next().unwrap().split(',').collect();
         let i = header

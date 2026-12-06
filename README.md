@@ -358,9 +358,12 @@ duello modes pair.duello.zip -1 protein.cif -o modes/
 | `--chain`       | all        | Chains kept in the scan; repeatable                                  |
 | `--rmsd`        | 4          | Poses within this B-bead RMSD (Å) are one mode                       |
 | `-n, --modes`   | 10         | Modes to keep                                                        |
+| `--contact-epsilon`, `--contact-molarity` | the session's | [Cosolute term](#cosolute-contact-term) ε (kJ·mol⁻¹·Å⁻²·M⁻¹) and _C₃_ (mol/L) the poses carry; needs a scan made with `--contact` |
 | `-o, --output`  | modes      | Output directory                                                     |
 
 It writes `modes.csv` (shares of the attraction and of K_a's _B2_ − _B2_ʳᵉᶠ, _B2_ term, pose count, _U_, _R_, ω and vertex directions; K_a shares may sum past 100 % as soft repulsion offsets attraction, and are empty without association), `modeNN_cg.xyz` with both bodies' beads and, given structures, `modes_allatom.pdb` with one model per mode, the molecules as chains A and B. Scans of XYZ input have no atoms, so only CG files. Sessions also carry these files under `twobody/modes/`.
+
+With a cosolute, each pose's energy includes its contact term −ε·_C₃_·_A_, as in the shown PMF, so modes are ranked, and _U_ reported, with it. By default this is the session's own cosolute, the one the web tool showed when it saved; the session's extracts and the web's Binding Modes pane use the same one.
 
 Given structures, each mode's dimer also gets its infinite-dilution diffusion: `modes.csv` gains `D_t/(Å²/ns)`, `D_r/(1/ns)` and `D_t/D_t1`, the dimer's _D_t_ over molecule 1's monomer (about 0.7–0.8 for two similar proteins), and the printed table ends with each monomer's _D_t_⁰. They come from hydrocrab's residue-bead model (6.1 Å, as Dynamic MC uses) in water at the scan's temperature, on the very atoms of `modes_allatom.pdb`. DLS, NMR or FCS see a population average of monomer and dimer, weighted by association, not the dimer alone. Without structures the columns are left out, and the reason is printed. Session extracts don't compute _D_, so their `modes.csv` has no _D_ columns.
 

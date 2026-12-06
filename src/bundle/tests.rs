@@ -719,3 +719,32 @@ fn contact_layout_mismatch_refused_on_load() {
     let zip = bundle.to_zip(&Extracts::default()).unwrap();
     assert!(Bundle::from_zip(&zip).is_err());
 }
+
+// Extracts show what the web showed when it saved: PMF and modes with the
+// session's cosolute.
+#[test]
+fn twobody_extracts_carry_the_sessions_cosolute() {
+    use crate::contact::CosoluteContact;
+    use crate::modes::{export::ModeExport, ModeSpec};
+    let scan = crate::contact::thermodynamics_tests::with_area(100.0);
+    let cosolute = CosoluteContact::new(0.05, 1.0).unwrap();
+    let zip = |contact| {
+        let bundle = Bundle {
+            session: Session {
+                contact,
+                ..session()
+            },
+            scan: Some(scan.clone()),
+            ..Default::default()
+        };
+        bundle.to_zip(&Extracts::default()).unwrap()
+    };
+    let (off, on) = (zip(CosoluteContact::default()), zip(cosolute));
+    let spec = ModeSpec::with_cosolute(cosolute);
+    let modes = ModeExport::new(&scan, spec, None).unwrap().csv();
+    assert_eq!(entry_text(&on, "twobody/modes/modes.csv"), modes);
+    let (points, _) = scan.thermodynamics(cosolute).unwrap();
+    let pmf = entry_text(&on, "twobody/pmf.csv");
+    assert_eq!(pmf, crate::report::pmf_csv(&points));
+    assert_ne!(pmf, entry_text(&off, "twobody/pmf.csv"));
+}

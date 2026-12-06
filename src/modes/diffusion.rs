@@ -151,7 +151,7 @@ mod tests {
 
     static LYSOZYME: LazyLock<Solved> = LazyLock::new(|| {
         let (scan, file, atoms) = scan_of(["2CDS.cif", "2CDS.cif"]);
-        let modes = binding_modes(&scan, ModeSpec::default());
+        let modes = binding_modes(&scan, ModeSpec::default()).unwrap();
         assert!(!modes.modes.is_empty(), "the fixture should attract");
         let diffusion = DimerDiffusion::new(&scan, &modes, atoms.clone())
             .unwrap()
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn a_heterodimer_relates_to_molecule_one() {
         let (scan, _, atoms) = scan_of(["2CDS.cif", "7KTZ.pdb"]);
-        let modes = binding_modes(&scan, ModeSpec::default());
+        let modes = binding_modes(&scan, ModeSpec::default()).unwrap();
         let mut d = DimerDiffusion::new(&scan, &modes, atoms).unwrap();
         // Both monomers, then mode 0.
         assert_eq!(

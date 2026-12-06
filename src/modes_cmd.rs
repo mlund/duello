@@ -31,6 +31,9 @@ pub struct ModesArgs {
     /// Number of modes
     #[arg(short = 'n', long, default_value = "10")]
     modes: usize,
+    // Defaults to the session's cosolute.
+    #[command(flatten)]
+    contact: crate::contact_args::ContactArgs,
     /// Output directory
     #[arg(short = 'o', long, default_value = "modes")]
     output: PathBuf,
@@ -45,9 +48,12 @@ pub fn run_modes(args: &ModesArgs) -> Result<()> {
     let spec = ModeSpec {
         rmsd: args.rmsd,
         max_modes: args.modes,
+        // As given, else as the session showed it.
+        cosolute: args.contact.or(bundle.session.contact)?,
     };
+    scan.log_cosolute(spec.cosolute);
     let atoms = all_atoms(args, &bundle, scan)?;
-    let mut export = ModeExport::new(scan, spec, atoms.clone());
+    let mut export = ModeExport::new(scan, spec, atoms.clone())?;
     let diffusion = dimer_diffusion(scan, &export.modes, atoms);
     if let Ok(d) = &diffusion {
         export = export.with_diffusion(d);
