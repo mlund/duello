@@ -79,11 +79,17 @@ pub fn resolve_rmin(
             auto
         }
     };
+    ensure_range(rmin, rmax)?;
+    Ok(rmin)
+}
+
+/// An R range with at least room for a bin.
+pub fn ensure_range(rmin: f64, rmax: f64) -> anyhow::Result<()> {
     anyhow::ensure!(
         rmin < rmax,
         "R_min ({rmin:.1} Å) must be below R_max ({rmax:.1} Å)"
     );
-    Ok(rmin)
+    Ok(())
 }
 
 /// Each orientation's overlap intervals, radii scaled by `scale`.

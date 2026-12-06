@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn chains_are_listed_in_file_order_with_residue_counts() {
-        let found = chains(&crate::web_api::tests::two_chains());
+        let found = chains(&crate::test_support::two_chains());
         assert_eq!(found, [("A".to_string(), 3), ("B".to_string(), 2)]);
     }
 
@@ -385,7 +385,7 @@ mod tests {
             ..Default::default()
         };
         let molecule =
-            finish(Titrating::start(&crate::web_api::tests::two_chains(), spec, 1).unwrap());
+            finish(Titrating::start(&crate::test_support::two_chains(), spec, 1).unwrap());
         let chains: Vec<_> = molecule.beads.iter().map(|b| b.chain.as_str()).collect();
         assert_eq!(chains, ["B"; 4]);
     }

@@ -28,6 +28,7 @@ pub mod icoscan;
 pub mod modes;
 pub mod molecule;
 pub mod nbody;
+pub mod pair_scan;
 pub mod poses;
 pub mod report;
 mod sample;
@@ -35,6 +36,8 @@ pub mod solution;
 pub mod steric;
 pub mod structure;
 pub mod system;
+#[cfg(test)]
+mod test_support;
 #[cfg(feature = "cli")]
 pub mod trajectory;
 mod virial;

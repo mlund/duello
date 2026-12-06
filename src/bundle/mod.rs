@@ -181,5 +181,16 @@ fn unique_names(names: impl Iterator<Item = String>) -> Vec<String> {
     unique
 }
 
+/// A scan's canonical entries, path and bytes: equal exactly when two scans
+/// would save the same session.
+#[cfg(test)]
+pub(crate) fn scan_bytes(scan: &ScanArchive) -> Vec<(String, Vec<u8>)> {
+    let entries = canonical::scan_entries(scan).unwrap();
+    entries
+        .into_iter()
+        .map(|e| (e.path, e.bytes.into_owned()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

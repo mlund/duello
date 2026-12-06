@@ -221,6 +221,7 @@ impl SplinedPotentials {
 /// SR potentials from the faunus `NonbondedMatrix` and precomputed Coulomb
 /// prefactors. Callers don't need to know whether energy comes from a spline,
 /// exact potential, or analytical formula.
+#[derive(Clone)]
 pub struct PairMatrix {
     nonbonded: NonbondedMatrix,
     coulomb_params: CoulombParams,
