@@ -39,7 +39,7 @@ pub mod system;
 #[cfg(test)]
 mod test_support;
 #[cfg(feature = "cli")]
-pub mod trajectory;
+mod trajectory;
 mod virial;
 pub mod web_api;
 

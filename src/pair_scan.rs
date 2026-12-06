@@ -107,6 +107,26 @@ pub struct ScanOutput {
     pub atom_kinds: Vec<AtomKind>,
 }
 
+#[cfg(feature = "cli")]
+impl ScanOutput {
+    /// Every table pose as an XTC trajectory, with energy and topology sidecars.
+    ///
+    /// The gzip stream is finished even if writing fails; an unfinished one
+    /// leaves the energy sidecar unreadable.
+    pub fn write_trajectory(&self, path: &Path) -> anyhow::Result<()> {
+        use crate::trajectory::{write_table_poses, write_topology};
+        use crate::trajectory::{FileTrajectoryWriter, TrajectoryPaths};
+        let (table, settings) = (&self.archive.table, &self.archive.settings);
+        let paths = TrajectoryPaths::derive(path);
+        let omega_step = icoscan::omega_step(settings.subdivision, settings.max_ndiv);
+        let [a, b] = &self.bodies;
+        write_topology(&paths, table, omega_step, a, b, &self.atom_kinds)?;
+        let mut writer = FileTrajectoryWriter::create(&paths)?;
+        let written = write_table_poses(&mut writer, table, omega_step, a, b);
+        written.and(writer.finish())
+    }
+}
+
 /// A loaded, checked scan, ready to run.
 pub struct PairScan {
     system: PairSystem,
@@ -173,21 +193,29 @@ impl PairScan {
     /// If `engine` is unavailable, `on_progress` cancels, or a backend fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn run(&self, engine: Engine, on_progress: OnProgress) -> anyhow::Result<ScanOutput> {
+        self.run_energies(engine, on_progress)?
+            .complete(on_progress)
+    }
+
+    /// The energy pass alone, so its results can be saved before the contact
+    /// pass, which can fail on the GPU.
+    ///
+    /// # Errors
+    /// If `engine` is unavailable, `on_progress` cancels, or a backend fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_energies(
+        &self,
+        engine: Engine,
+        on_progress: OnProgress,
+    ) -> anyhow::Result<ContactSteps> {
         let backend = pollster::block_on(self.backend(engine))?;
         let params = self.params();
         let energies = |p| report(on_progress, ScanProgress::Energies(p));
+        let start = std::time::Instant::now();
         let scan = icoscan::compute_scan(&params, &backend, Some(&energies))?;
-        let samples = scan.samples.clone();
-        let archive = pollster::block_on(async {
-            let steps = self.contact_steps(&params, scan).await?;
-            steps.finish_reporting(on_progress).await
-        })?;
-        Ok(ScanOutput {
-            archive,
-            samples,
-            bodies: [self.system.ref_a.clone(), self.system.ref_b.clone()],
-            atom_kinds: self.system.topology.atomkinds().to_vec(),
-        })
+        let seconds = start.elapsed().as_secs_f64();
+        log::info!("Finished computing energies in {seconds:.2}s");
+        pollster::block_on(self.contact_steps(&params, scan))
     }
 
     /// Scans; the caller steps the contact pass, so a browser can yield.
@@ -232,6 +260,7 @@ impl PairScan {
         scan: ScanResult,
     ) -> anyhow::Result<ContactSteps> {
         let system = &self.system;
+        let samples = scan.samples.clone();
         let archive = ScanArchive::from_scan(
             self.settings.clone(),
             params,
@@ -245,7 +274,13 @@ impl PairScan {
             Some((surface, settings)) => Some(archive.contact_pass(surface, settings).await),
             None => None,
         };
-        Ok(ContactSteps { archive, contact })
+        let output = ScanOutput {
+            archive,
+            samples,
+            bodies: [system.ref_a.clone(), system.ref_b.clone()],
+            atom_kinds: system.topology.atomkinds().to_vec(),
+        };
+        Ok(ContactSteps { output, contact })
     }
 
     async fn backend(&self, engine: Engine) -> anyhow::Result<AnyBackend> {
@@ -415,6 +450,7 @@ async fn auto_backend(
     }
     let grid = GridBackend::try_new_async(a.clone(), b.clone(), splines, coulomb, spec);
     if let Some(grid) = grid.await {
+        log::info!("GPU found; using the grid backend");
         return Ok(AnyBackend::Grid(grid));
     }
     Ok(AnyBackend::Gpu(
@@ -476,11 +512,16 @@ impl AsyncEnergyBackend for AnyBackend {
 /// paces the pass with [`step`](Self::step), so a browser stays responsive
 /// and Stop works throughout.
 pub struct ContactSteps {
-    archive: ScanArchive,
+    output: ScanOutput,
     contact: Option<ContactPass>,
 }
 
 impl ContactSteps {
+    /// The scan so far: its archive has no contact areas until finished.
+    pub const fn output(&self) -> &ScanOutput {
+        &self.output
+    }
+
     /// Tabulates more contact poses: poses done and in all, or None once
     /// there are none left. Awaiting a GPU step yields to the browser.
     ///
@@ -493,14 +534,16 @@ impl ContactSteps {
         Ok(pass.step().await?.then(|| pass.progress()))
     }
 
-    /// Steps to the end, reporting each step, and finishes.
+    /// Runs the contact pass to the end, reporting each step.
     ///
     /// # Errors
     /// If `on_progress` cancels, or the GPU fails.
-    pub(crate) async fn finish_reporting(
-        mut self,
-        on_progress: OnProgress<'_>,
-    ) -> anyhow::Result<ScanArchive> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn complete(self, on_progress: OnProgress) -> anyhow::Result<ScanOutput> {
+        pollster::block_on(self.finish_reporting(on_progress))
+    }
+
+    async fn finish_reporting(mut self, on_progress: OnProgress<'_>) -> anyhow::Result<ScanOutput> {
         while let Some((done, total)) = self.step().await? {
             let progress = ScanProgress::Contacts { done, total };
             anyhow::ensure!(
@@ -508,7 +551,7 @@ impl ContactSteps {
                 "Scan cancelled"
             );
         }
-        self.finish()
+        self.into_output()
     }
 
     /// The archive, with the contact table once [`step`](Self::step) is done.
@@ -516,11 +559,15 @@ impl ContactSteps {
     /// # Errors
     /// If the contact pass is unfinished.
     pub fn finish(self) -> anyhow::Result<ScanArchive> {
-        let mut archive = self.archive;
+        Ok(self.into_output()?.archive)
+    }
+
+    fn into_output(self) -> anyhow::Result<ScanOutput> {
+        let mut output = self.output;
         if let Some(pass) = self.contact {
-            archive.finish_contact(pass)?;
+            output.archive.finish_contact(pass)?;
         }
-        Ok(archive)
+        Ok(output)
     }
 }
 
@@ -814,14 +861,30 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_energy_pass_is_complete_before_the_contact_pass() {
+        let peptide = pdb(&["LEU", "LYS", "LEU"]);
+        let scan = PairScan::prepare(contact_request(&peptide)).unwrap();
+        let energies = scan.run_energies(Engine::Reference, None).unwrap();
+        let before = energies.output();
+        assert!(before.archive.contact.is_none());
+        let table = before.archive.table.to_bytes().unwrap();
+        let samples = before.samples.len();
+        let after = energies.complete(None).unwrap();
+        assert!(after.archive.contact.is_some());
+        assert_eq!(after.archive.table.to_bytes().unwrap(), table);
+        assert_eq!(after.samples.len(), samples);
+    }
+
     /// The browser's path: same archive, contact table included.
     #[test]
     fn async_matches_sync() {
         let peptide = pdb(&["LEU", "LYS", "LEU"]);
         let scan = PairScan::prepare(contact_request(&peptide)).unwrap();
         let sync = scan.run(Engine::Reference, None).unwrap().archive;
-        let steps = pollster::block_on(scan.run_async(Engine::Reference, None)).unwrap();
-        let not_sync = pollster::block_on(steps.finish_reporting(None)).unwrap();
+        let mut steps = pollster::block_on(scan.run_async(Engine::Reference, None)).unwrap();
+        while pollster::block_on(steps.step()).unwrap().is_some() {}
+        let not_sync = steps.finish().unwrap();
         assert!(not_sync.contact.is_some());
         let bytes = crate::bundle::scan_bytes;
         assert!(bytes(&not_sync) == bytes(&sync), "archives differ");

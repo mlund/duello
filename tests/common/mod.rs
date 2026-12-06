@@ -36,3 +36,18 @@ pub fn run(cmd: &mut Command) -> String {
     );
     String::from_utf8(out.stdout).unwrap()
 }
+
+/// Gzip-compressed text, decoded.
+pub fn gunzip(bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+/// `got` within relative `tol` of `want`.
+pub fn rel_close(got: f64, want: f64, tol: f64) -> bool {
+    got == want || (got - want).abs() <= tol * got.abs().max(want.abs())
+}

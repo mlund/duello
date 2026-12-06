@@ -34,3 +34,6 @@ output.*
 .ipynb_checkpoints
 __pycache__/
 latex_spectral_analysis/
+
+# CLI output fixtures
+!tests/fixtures/**

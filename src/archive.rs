@@ -186,7 +186,7 @@ pub struct FreeSaltEstimate {
 impl ScanArchive {
     /// Packages a finished scan; its table already carries the metadata (tail
     /// fit, temperature, point group) that consumers need.
-    pub fn from_scan(
+    pub(crate) fn from_scan(
         settings: ScanSettings,
         params: &ScanParams,
         scan: ScanResult,

@@ -3,8 +3,7 @@
 
 mod common;
 
-use common::{duello, example, workdir};
-use std::io::Read;
+use common::{duello, example, gunzip, workdir};
 
 #[test]
 fn scan_writes_coupled_trajectory_and_energies() {
@@ -54,10 +53,7 @@ fn scan_writes_coupled_trajectory_and_energies() {
     let topology = std::fs::read_to_string(dir.join("traj.xyz")).unwrap();
     assert_eq!(topology.lines().next().unwrap(), "134");
 
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(&csv).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
+    let text = gunzip(&std::fs::read(&csv).unwrap());
     // The header itself is asserted by the unit tests, against the shared const.
     let mut rows = text.lines();
     rows.next().unwrap();
