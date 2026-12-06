@@ -15,24 +15,23 @@
 mod contact_args;
 mod modes_cmd;
 mod nbody_cmd;
+mod scan_outputs;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cgkitten::{residue::PkaOverrides, CgSystem};
 use clap::{Parser, Subcommand};
 use duello::{
-    backend::{
-        self,
-        grid::{GridBackend, GridSpec, DEFAULT_ENERGY_CAP, DEFAULT_GRID_SPACING},
-        GpuBackend, SimdBackend,
-    },
-    energy::{self, CoulombParams, SplinedPotentials},
-    icoscan, report,
+    archive::ScanSettings,
+    backend::grid::{GridSpec, DEFAULT_ENERGY_CAP, DEFAULT_GRID_SPACING},
+    energy,
+    pair_scan::{Engine, PairScan, PairScanRequest, ScanExtras, SplineOptions},
+    report,
     structure::{pqr_write_atom, Structure},
     system::{CgOptions, PairSpec, PairSystem, Source},
     Adaptive3DBuilder, IcoTable2D, Sample, SphericalCoord, UnitQuaternion, Vector3,
 };
-use faunus::interatomic::coulomb::{pairwise::Plain, permittivity, DebyeLength, Medium, Salt};
-use faunus::interatomic::twobody::{GridTrim, GridType, SplineConfig};
+use faunus::interatomic::coulomb::{pairwise::Plain, DebyeLength, Medium, Salt};
+use faunus::interatomic::twobody::GridType;
 use faunus::topology::{FindByName, Topology};
 use itertools::Itertools;
 use std::process::ExitCode;
@@ -205,6 +204,18 @@ pub enum Backend {
     /// GPU with precomputed short-range maps: several times faster, B₂ within
     /// a few percent at the default --grid-spacing
     Grid,
+}
+
+impl Backend {
+    const fn engine(self, grid: GridSpec) -> Engine {
+        match self {
+            Self::Auto => Engine::Auto(grid),
+            Self::Grid => Engine::Grid(grid),
+            Self::Gpu => Engine::Gpu,
+            Self::Simd => Engine::Simd,
+            Self::Reference => Engine::Reference,
+        }
+    }
 }
 
 /// Angular subdivision/lookup scheme for the icosphere meshes.
@@ -495,44 +506,64 @@ fn save_generated(inputs: &[&PathBuf], generated: Option<&CgSystem>) -> Result<(
     Ok(())
 }
 
-/// Archive contents for `--savescan`; see `ScanSettings` for what isn't recorded.
-fn save_scan_request(
-    cmd: &Commands,
-    path: PathBuf,
-    (rmin, rmin_auto): (f64, bool),
-    homo_dimer: bool,
-    generated: Option<&cgkitten::CgSystem>,
-    multipoles: [Option<duello::archive::Multipole>; 2],
-) -> Result<icoscan::SaveScan> {
+/// The core's request from the scan flags; the output paths are the CLI's own.
+fn scan_request(cmd: &Commands) -> Result<PairScanRequest<'_>> {
     let Commands::Scan {
+        mol1,
+        mol2,
+        topology,
+        fixed_dielectric,
+        grid,
+        cg,
+        ..
+    } = cmd
+    else {
+        bail!("Unknown command");
+    };
+    let options = cg.options()?;
+    let extras = ScanExtras {
+        topology: topology.as_deref(),
+        fixed_dielectric: *fixed_dielectric,
+        scale_hydrophobic: options.scale_hydrophobic,
+        pka: options.pka.clone(),
+        splines: SplineOptions {
+            grid_type: grid.grid_type.into(),
+            energy_cap: grid.energy_cap,
+        },
+    };
+    Ok(PairScanRequest {
+        molecules: [Source::File(mol1), Source::File(mol2)],
+        chains: [&cg.chain, &cg.chain],
+        settings: scan_settings(cmd, options)?,
+        extras,
+        contact: contact_settings(cmd),
+    })
+}
+
+/// What the archive records; `prepare` settles `homo_dimer` and an automatic R_min.
+fn scan_settings(cmd: &Commands, cg: CgOptions) -> Result<ScanSettings> {
+    let Commands::Scan {
+        rmin,
         rmax,
         dr,
-        topology: top_file,
         ionic_strength,
         temperature,
         max_ndiv,
         gradient_threshold,
-        grid,
-        cg,
         locator,
+        grid,
         coulomb_cutoff,
         ..
     } = cmd
     else {
         bail!("Unknown command");
     };
-    let cg = cg.options()?;
-    // Without generated CG, a --top file defined the system, not cg.model.
-    let model = match generated {
-        Some(_) => cg.model,
-        None => "custom topology".to_string(),
-    };
-    let settings = duello::archive::ScanSettings {
+    Ok(ScanSettings {
         ph: cg.ph,
-        model,
+        model: cg.model,
         single_bead: cg.single_bead,
-        rmin,
-        rmin_auto,
+        rmin: rmin.unwrap_or_default(),
+        rmin_auto: rmin.is_none(),
         rmax: *rmax,
         dr: *dr,
         ionic_strength: *ionic_strength,
@@ -540,22 +571,9 @@ fn save_scan_request(
         max_ndiv: *max_ndiv,
         gradient_threshold: *gradient_threshold,
         grid_size: grid.size,
-        homo_dimer,
+        homo_dimer: false,
         subdivision: (*locator).into(),
         coulomb_cutoff: *coulomb_cutoff,
-    };
-    // A given --top file replaces CG generation, so it is the topology to keep.
-    let topology_yaml = match (generated, top_file) {
-        (Some(cg), _) => cg.topology.clone(),
-        (None, Some(file)) => std::fs::read_to_string(file)?,
-        (None, None) => String::new(),
-    };
-    Ok(icoscan::SaveScan {
-        path,
-        settings,
-        topology_yaml,
-        multipoles,
-        contact: contact_settings(cmd),
     })
 }
 
@@ -584,227 +602,45 @@ fn do_scan(cmd: &Commands) -> Result<()> {
     let Commands::Scan {
         mol1,
         mol2,
-        rmin,
-        rmax,
-        dr,
-        topology: top_file,
-        ionic_strength,
-        temperature,
-        fixed_dielectric,
         pmf_file,
         savetable,
         savescan,
         xtcfile,
-        max_ndiv,
-        gradient_threshold,
-        locator,
-        backend: backend_type,
-        grid,
+        backend,
         grid_spacing,
         grid_cap,
-        coulomb_cutoff,
-        // Read by `contact_settings`.
-        contact: _,
-        contact_selection: _,
-        contact_probe: _,
-        contact_ndiv: _,
-        contact_skip_above: _,
-        cg,
+        contact,
         check,
+        ..
     } = cmd
     else {
         bail!("Unknown command");
     };
-    // Explicit ranges fail before coarse-graining, so `--check` catches them.
     anyhow::ensure!(
-        rmin.is_none_or(|rmin| rmin < *rmax),
-        "R_min ({:.1} Å) must be below R_max ({rmax:.1} Å)",
-        rmin.unwrap_or_default()
+        !contact || savescan.is_some(),
+        "--contact stores its table in the session, so it needs --savescan"
     );
-
-    // Canonical paths, so `x.cif` and `./x.cif` count as the same molecule.
-    let canonical = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-    let homo_dimer = canonical(mol1) == canonical(mol2);
-    let loaded: &[&PathBuf] = if homo_dimer { &[mol1] } else { &[mol1, mol2] };
-    if homo_dimer {
-        info!("Homo-dimer detected (same input files); reusing single coarse-graining");
-    }
-
-    // Either use fixed dielectric constant or calculate it from the medium
-    let medium = fixed_dielectric.map_or_else(
-        || Medium::salt_water(*temperature, Salt::SodiumChloride, *ionic_strength),
-        |dielectric_const| {
-            Medium::new(
-                *temperature,
-                permittivity::Permittivity::Fixed(dielectric_const),
-                Some((Salt::SodiumChloride, *ionic_strength)),
-            )
-        },
-    );
-
-    let PairSystem {
-        ref_a,
-        ref_b,
-        topology,
-        pair_matrix,
-        generated,
-        multipoles,
-    } = PairSystem::load(PairSpec {
-        a: Source::File(mol1),
-        b: (!homo_dimer).then_some(Source::File(mol2)),
-        top: top_file.as_deref(),
-        chains: [&cg.chain, &cg.chain],
-        cg: cg.options()?,
-        medium: &medium,
-    })?;
-    let pair_matrix = pair_matrix.with_coulomb_cutoff(*coulomb_cutoff)?;
-    let rmin_auto = rmin.is_none();
-    let rmin = duello::steric::resolve_rmin(*rmin, [&ref_a, &ref_b], *dr, *rmax)?;
-
-    info!("{medium}");
-    info!(
-        "Molecular net-charges:    [{:.2}e, {:.2}e]",
-        ref_a.net_charge(),
-        ref_b.net_charge(),
-    );
-
-    const ELECTRON_ANGSTROM_TO_DEBYE: f64 = 4.803_204_25;
-    info! {
-        "Molecular dipole moments: [{:.2} D, {:.2} D]",
-        ref_a.dipole_moment().norm() * ELECTRON_ANGSTROM_TO_DEBYE,
-        ref_b.dipole_moment().norm() * ELECTRON_ANGSTROM_TO_DEBYE,
-    };
-
-    info!(
-        "Molecular masses (g/mol): [{:.2}, {:.2}]",
-        ref_a.total_mass(),
-        ref_b.total_mass(),
-    );
-
-    info!("COM range: [{rmin:.1}, {rmax:.1}) in {dr:.1} Å steps 🐾");
-
-    let scan_config = icoscan::ScanConfig {
-        params: icoscan::ScanParams {
-            rmin,
-            rmax: *rmax,
-            dr: *dr,
-            temperature: *temperature,
-            charges: [ref_a.net_charge(), ref_b.net_charge()],
-            dipole_moments: [ref_a.dipole_moment().norm(), ref_b.dipole_moment().norm()],
-            kappa: medium.debye_length().map(|dl| 1.0 / dl),
-            permittivity: medium.permittivity(),
-            max_n_div: *max_ndiv,
-            gradient_threshold: *gradient_threshold,
-            subdivision: (*locator).into(),
-            homo_dimer,
-            reach: pair_matrix.reach(&ref_a, &ref_b),
-        },
-        pmf_file: pmf_file.clone(),
-        save_table: savetable.clone(),
-        trajectory: xtcfile.clone(),
-        atom_kinds: topology.atomkinds().to_vec(),
-        save_scan: savescan
-            .clone()
-            .map(|path| {
-                save_scan_request(
-                    cmd,
-                    path,
-                    (rmin, rmin_auto),
-                    homo_dimer,
-                    generated.as_ref(),
-                    multipoles,
-                )
-            })
-            .transpose()?,
-    };
-    icoscan::validate(&scan_config.params)?;
-    // The contact pass runs after the scan, so its inputs are checked now.
-    if let Some(settings) = contact_settings(cmd) {
-        anyhow::ensure!(
-            savescan.is_some(),
-            "--contact stores its table in the session, so it needs --savescan"
-        );
-        let kinds = topology.atomkinds();
-        duello::contact::ContactSurface::new(&ref_a, &ref_b, kinds, &settings)?;
-    }
+    let scan = PairScan::prepare(scan_request(cmd)?)?;
     if *check {
         return input_ok();
     }
-    save_generated(loaded, generated.as_ref())?;
-
-    if let Backend::Reference = backend_type {
-        let backend = backend::cpu::CpuBackend::new(ref_a, ref_b, pair_matrix);
-        return icoscan::do_icoscan(&scan_config, &backend);
-    }
-    info!("Split path: SR splines over each pair's range + analytical Coulomb");
-    // Safe to cap: Coulomb is evaluated analytically, outside the splines.
-    let spline_config = SplineConfig {
-        n_points: grid.size,
-        grid_type: grid.grid_type.into(),
-        grid_trim: grid
-            .energy_cap
-            .map_or(GridTrim::NoTrim, |cap| GridTrim::RepulsiveDecay {
-                energy_cap: cap,
-            }),
-        ..Default::default()
+    let loaded: &[&PathBuf] = if scan.settings().homo_dimer {
+        &[mol1]
+    } else {
+        &[mol1, mol2]
     };
-    let splined = pair_matrix.create_sr_splines(spline_config)?;
-    let split = SplitPath {
-        ref_a,
-        ref_b,
-        splined: &splined,
-        coulomb: pair_matrix.coulomb_params(),
-        grid: GridSpec {
-            spacing: *grid_spacing,
-            energy_cap: *grid_cap,
-        },
+    save_generated(loaded, scan.generated())?;
+    let grid = GridSpec {
+        spacing: *grid_spacing,
+        energy_cap: *grid_cap,
     };
-    split.scan(&scan_config, *backend_type)
-}
-
-/// Inputs of the backends that spline short range and sum Yukawa exactly.
-struct SplitPath<'a> {
-    ref_a: Structure,
-    ref_b: Structure,
-    splined: &'a SplinedPotentials,
-    coulomb: &'a CoulombParams,
-    grid: GridSpec,
-}
-
-impl SplitPath<'_> {
-    fn scan(self, config: &icoscan::ScanConfig, backend: Backend) -> Result<()> {
-        let (a, b, splined, coulomb) = (self.ref_a, self.ref_b, self.splined, self.coulomb);
-        match backend {
-            Backend::Gpu => icoscan::do_icoscan(config, &GpuBackend::new(a, b, splined, coulomb)?),
-            Backend::Simd => icoscan::do_icoscan(config, &SimdBackend::new(a, b, splined, coulomb)),
-            Backend::Grid => {
-                let grid = GridBackend::new(a, b, splined, coulomb, self.grid)?;
-                icoscan::do_icoscan(config, &grid)
-            }
-            Backend::Auto => SplitPath {
-                ref_a: a,
-                ref_b: b,
-                ..self
-            }
-            .scan_auto(config),
-            Backend::Reference => unreachable!("exact potentials aren't splined"),
-        }
-    }
-
-    /// The grid on a GPU, the GPU pair kernel if its maps don't fit, else SIMD:
-    /// auto promises a scan, so it doesn't fail where a slower backend works.
-    fn scan_auto(self, config: &icoscan::ScanConfig) -> Result<()> {
-        if !GpuBackend::is_available() {
-            info!("No GPU available, using SIMD backend");
-            return self.scan(config, Backend::Simd);
-        }
-        info!("Auto-detected GPU; using the grid backend");
-        let (a, b) = (self.ref_a.clone(), self.ref_b.clone());
-        match GridBackend::try_new(a, b, self.splined, self.coulomb, self.grid) {
-            Some(grid) => icoscan::do_icoscan(config, &grid),
-            None => self.scan(config, Backend::Gpu),
-        }
-    }
+    let paths = scan_outputs::Paths {
+        pmf: pmf_file,
+        table: savetable.as_deref(),
+        session: savescan.as_deref(),
+        trajectory: xtcfile.as_deref(),
+    };
+    scan_outputs::run(&scan, backend.engine(grid), &paths)
 }
 
 /// Compute radial+angular energy table between a rigid body and a single test atom

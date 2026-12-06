@@ -491,7 +491,7 @@ mod tests {
     /// fixed XYZ charges were never titrated.
     #[test]
     fn multipoles_follow_the_pair() {
-        let pdb = crate::web_api::tests::two_chains();
+        let pdb = crate::test_support::two_chains();
         let (a, b) = (["A".to_string()], ["B".to_string()]);
         let hetero = load(
             Source::PdbBytes(&pdb),
@@ -523,7 +523,7 @@ mod tests {
     /// Each molecule keeps its own chains, so one file can give both partners.
     #[test]
     fn each_molecule_keeps_its_own_chains() {
-        let pdb = crate::web_api::tests::two_chains();
+        let pdb = crate::test_support::two_chains();
         let (a, b) = (["A".to_string()], ["B".to_string()]);
         let system = PairSystem::load(PairSpec {
             a: Source::PdbBytes(&pdb),

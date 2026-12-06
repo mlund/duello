@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{duello, example, run, workdir};
+use common::{duello, example, rel_close, run, workdir};
 use std::path::Path;
 use std::process::Command;
 
@@ -44,10 +44,9 @@ fn b2(dir: &Path) -> f64 {
 }
 
 fn assert_rel_eq(actual: f64, expected: f64) {
-    let rel = ((actual - expected) / expected).abs();
     assert!(
-        rel < REL_TOL,
-        "got {actual}, expected {expected} (rel {rel:e})"
+        rel_close(actual, expected, REL_TOL),
+        "got {actual}, expected {expected}"
     );
 }
 
@@ -128,6 +127,27 @@ fn check_validates_without_scanning() {
     let dir = workdir("char_check");
     run(cppm_scan(&dir, "cppm/cppm-p00.xyz", &example("cppm/cppm-p18.xyz")).arg("--check"));
     assert!(!dir.join("pmf.dat").exists());
+}
+
+/// The contact pass runs after the scan, yet `--check` must catch its
+/// selection, before any coarse-grained output is kept.
+#[test]
+fn check_rejects_an_empty_contact_selection() {
+    let dir = workdir("char_check_contact");
+    let cif = example("calvados3/2CDS.cif");
+    let out = duello(&dir)
+        .args(["scan", "--check", "-1"])
+        .arg(&cif)
+        .arg("-2")
+        .arg(&cif)
+        .args(["--rmin", "40", "--rmax", "44", "--dr", "2"])
+        .args(["--contact", "--contact-selection", "atomtype XYZ"])
+        .args(["--savescan", "s.duello.zip"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("picks no bead"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files written");
 }
 
 /// An unknown test atom must fail `--check`, not just the real run.

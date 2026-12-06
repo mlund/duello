@@ -23,11 +23,8 @@ use icotable::{AdaptiveBuilder, Subdivision, Table6DAdaptive};
 use icotable::{TableMetadata, TailCorrectionTerm};
 use std::ops::ControlFlow;
 
-#[cfg(feature = "cli")]
-use std::path::PathBuf;
-
 /// Configuration for a 6D icoscan (I/O-free parameters only)
-pub struct ScanParams {
+pub(crate) struct ScanParams {
     pub rmin: f64,
     pub rmax: f64,
     pub dr: f64,
@@ -55,14 +52,9 @@ pub struct ScanParams {
 }
 
 impl ScanParams {
-    /// Convention the scan's table is generated in. Homodimers use HalfTurn:
+    /// Point group the table is stored with. Homodimers use HalfTurn:
     /// exchange then only swaps the directions, so slabs are symmetric, half
     /// the poses suffice, and a lookup needs one table read instead of two.
-    pub fn twist(&self) -> icotable::Twist {
-        self.point_group().twist()
-    }
-
-    /// Point group the table is stored with; carries [`Self::twist`].
     pub fn point_group(&self) -> icotable::PointGroup {
         if self.homo_dimer {
             icotable::PointGroup::ExchangeHalfTurn
@@ -70,33 +62,6 @@ impl ScanParams {
             icotable::PointGroup::Asymmetric
         }
     }
-}
-
-/// CLI-specific scan configuration extending ScanParams with file paths.
-#[cfg(feature = "cli")]
-pub struct ScanConfig {
-    pub params: ScanParams,
-    pub pmf_file: PathBuf,
-    /// Save binary 6D table for Faunus lookup (.gz suffix enables gzip compression)
-    pub save_table: Option<PathBuf>,
-    /// Write every pose to an XTC trajectory with an energy CSV sidecar.
-    pub trajectory: Option<PathBuf>,
-    /// Atom names for the trajectory's topology file; XTC stores none.
-    pub atom_kinds: Vec<faunus::topology::AtomKind>,
-    /// Save a self-contained scan archive, e.g. for the web tool.
-    pub save_scan: Option<SaveScan>,
-}
-
-/// What an archive records beyond the scan itself.
-#[cfg(feature = "cli")]
-pub struct SaveScan {
-    pub path: PathBuf,
-    pub settings: crate::archive::ScanSettings,
-    pub topology_yaml: String,
-    /// Titration moments of A and B, kept beside their bodies.
-    pub multipoles: [Option<crate::archive::Multipole>; 2],
-    /// Tabulate contact areas in a second pass over the finished table.
-    pub contact: Option<crate::contact::ContactSettings>,
 }
 
 /// Progress of a running scan, reported after each R-bin.
@@ -196,7 +161,7 @@ fn make_6d_builder(params: &ScanParams) -> anyhow::Result<AdaptiveBuilder> {
 
 /// Fails, before any work, where [`compute_scan`] would refuse `params`.
 /// Builds only the angular meshes; slabs stay empty.
-pub fn validate(params: &ScanParams) -> anyhow::Result<()> {
+pub(crate) fn validate(params: &ScanParams) -> anyhow::Result<()> {
     make_6d_builder(params).map(drop)
 }
 
@@ -219,7 +184,7 @@ fn ensure_complete(params: &ScanParams, builder: &AdaptiveBuilder) -> anyhow::Re
 }
 
 /// Run the 6D scan computation, returning raw results without I/O.
-pub fn compute_scan<B: EnergyBackend + Sync>(
+pub(crate) fn compute_scan<B: EnergyBackend + Sync>(
     params: &ScanParams,
     backend: &B,
     on_progress: OnProgress,
@@ -321,7 +286,7 @@ fn finish_scan(
 
 /// Async version of compute_scan for WASM where GPU readback must be async.
 ///
-pub async fn compute_scan_async(
+pub(crate) async fn compute_scan_async(
     params: &ScanParams,
     backend: &impl crate::backend::AsyncEnergyBackend,
     on_progress: OnProgress<'_>,
@@ -518,107 +483,6 @@ fn table_metadata(params: &ScanParams, result: &ScanResult) -> TableMetadata {
         electric_prefactor: Some(electric_prefactor),
         point_group,
     }
-}
-
-/// CLI wrapper: runs compute_scan + file I/O + reporting.
-#[cfg(feature = "cli")]
-pub fn do_icoscan<B: EnergyBackend + Sync>(config: &ScanConfig, backend: &B) -> anyhow::Result<()> {
-    let start_time = std::time::Instant::now();
-    let result = compute_scan(&config.params, backend, None)?;
-
-    let elapsed = start_time.elapsed();
-    info!(
-        "Finished computing energies in {:.2}s",
-        elapsed.as_secs_f64()
-    );
-
-    if let Some(path) = &config.save_table {
-        log::info!("Saving adaptive 6D table to {}", path.display());
-        result.table.save(path)?;
-    }
-
-    let bodies = [backend.ref_a(), backend.ref_b()];
-    crate::report::report_pmf(
-        &result.samples,
-        bodies,
-        config.params.homo_dimer,
-        config.params.temperature,
-        &config.pmf_file,
-    )?;
-
-    // The archive consumes the result, so the trajectory reads its table.
-    let table = match &config.save_scan {
-        Some(save) => save_archive(save, config, result, backend)?.table,
-        None => result.table,
-    };
-    // Last: the trajectory can run to tens of GB, and losing the primary
-    // results to a full disk would waste the whole scan.
-    if let Some(path) = &config.trajectory {
-        write_trajectory(path, &table, config, backend)?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cli")]
-fn save_archive<B: EnergyBackend>(
-    save: &SaveScan,
-    config: &ScanConfig,
-    result: ScanResult,
-    backend: &B,
-) -> anyhow::Result<crate::archive::ScanArchive> {
-    let mut archive = crate::archive::ScanArchive::from_scan(
-        save.settings.clone(),
-        &config.params,
-        result,
-        [backend.ref_a(), backend.ref_b()],
-        save.multipoles.clone(),
-        &config.atom_kinds,
-        save.topology_yaml.clone(),
-    )?;
-    if let Some(settings) = &save.contact {
-        let bar = indicatif::ProgressBar::new(0).with_message("contact areas");
-        let progress = |done, total| {
-            bar.set_length(total as u64);
-            bar.set_position(done as u64);
-            std::ops::ControlFlow::Continue(())
-        };
-        let bodies = [backend.ref_a(), backend.ref_b()];
-        archive.tabulate_contact(settings, bodies, &config.atom_kinds, Some(&progress))?;
-        bar.finish_and_clear();
-    }
-    log::info!("Saving scan session to {}", save.path.display());
-    let bundle = crate::bundle::BundleRef {
-        session: &Default::default(),
-        scan: Some(&archive),
-        run: None,
-        trajectory: None,
-        dynamics: None,
-        dynamic_trajectory: None,
-    };
-    std::fs::write(&save.path, bundle.to_zip(&Default::default())?)?;
-    Ok(archive)
-}
-
-/// Write the pose trajectory and its two sidecars.
-///
-/// The gzip stream is finished even if writing fails; an unfinished one leaves
-/// the energy sidecar unreadable.
-#[cfg(feature = "cli")]
-fn write_trajectory<B: EnergyBackend>(
-    path: &std::path::Path,
-    table: &Table6DAdaptive<f32>,
-    config: &ScanConfig,
-    backend: &B,
-) -> anyhow::Result<()> {
-    use crate::trajectory::{write_table_poses, write_topology, TrajectoryPaths};
-    let paths = TrajectoryPaths::derive(path);
-    let omega_step = omega_step(config.params.subdivision, config.params.max_n_div);
-    let (ref_a, ref_b) = (backend.ref_a(), backend.ref_b());
-
-    write_topology(&paths, table, omega_step, ref_a, ref_b, &config.atom_kinds)?;
-    let mut writer = crate::trajectory::FileTrajectoryWriter::create(&paths)?;
-    let written = write_table_poses(&mut writer, table, omega_step, ref_a, ref_b);
-    written.and(writer.finish())
 }
 
 /// Build tail correction from the angularly averaged free energy at outer radial bins.
@@ -1015,7 +879,7 @@ mod tests {
         let result = compute_scan(&params, &StubBackend::new(), None).unwrap();
         let meta = table_metadata(&params, &result);
         assert_eq!(meta.point_group, icotable::PointGroup::ExchangeHalfTurn);
-        assert_eq!(params.twist(), icotable::Twist::HalfTurn);
+        assert_eq!(params.point_group().twist(), icotable::Twist::HalfTurn);
         // Saving checks slab symmetry (icotable invariant I6).
         let mut table = result.table;
         table.metadata = Some(meta);

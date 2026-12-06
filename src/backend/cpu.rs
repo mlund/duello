@@ -20,7 +20,7 @@ use crate::{energy::PairMatrix, structure::Structure};
 /// CPU backend for energy calculations.
 ///
 /// Uses the existing `PairMatrix` implementation with rayon parallelization
-/// happening at the caller level (in `do_icoscan`). Can be used with either
+/// happening at the caller level (in `compute_scan`). Can be used with either
 /// exact or splined pair potentials depending on the `PairMatrix` provided.
 pub struct CpuBackend {
     /// Reference structure for molecule A (centered at origin)

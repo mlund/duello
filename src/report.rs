@@ -127,7 +127,7 @@ pub fn report_pmf(
     bodies: [&Structure; 2],
     homo_dimer: bool,
     temperature: f64,
-    path: &std::path::PathBuf,
+    path: &std::path::Path,
 ) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use nu_ansi_term::Color::{Red, Yellow};

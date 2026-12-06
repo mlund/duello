@@ -53,7 +53,13 @@ impl GpuContext {
     /// Whether a compute adapter exists (WASM must use the async path).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn is_available() -> bool {
-        pollster::block_on(instance().request_adapter(&adapter_options())).is_ok()
+        pollster::block_on(Self::is_available_async())
+    }
+
+    /// As [`Self::is_available`], without blocking an async caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn is_available_async() -> bool {
+        instance().request_adapter(&adapter_options()).await.is_ok()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
