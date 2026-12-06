@@ -3,7 +3,7 @@
 use super::zipio::Entry;
 use crate::archive::{ScanArchive, Session};
 use crate::dmc::DynamicRecord;
-use crate::modes::export::{session_atoms, ModeExport};
+use crate::modes::export::{session_atoms, ModeExport, ModeFile};
 use crate::modes::ModeSpec;
 use crate::nbody::RunRecord;
 
@@ -12,9 +12,10 @@ const XYZ: &str = "chemical/x-xyz";
 pub fn twobody(scan: &ScanArchive, session: &Session) -> Vec<Entry<'static>> {
     let pmf = Entry::text(
         "twobody/pmf.csv",
-        crate::report::pmf_csv(&scan.points),
+        crate::report::pmf_csv(&shown_pmf(scan, session)),
         "text/csv",
-        "Potential of mean force F(R), mean energy U(R) and its variance C(R)/k",
+        "Potential of mean force F(R), mean energy U(R) and its variance C(R)/k, \
+         with the session's cosolute contact term",
     );
     let bodies = (1..).zip(&scan.bodies).map(|(i, body)| {
         Entry::text(
@@ -30,20 +31,39 @@ pub fn twobody(scan: &ScanArchive, session: &Session) -> Vec<Entry<'static>> {
         .collect()
 }
 
-/// Binding modes, with all-atom models if the session kept the scanned structures.
-fn mode_entries(scan: &ScanArchive, session: &Session) -> Vec<Entry<'static>> {
-    ModeExport::new(scan, ModeSpec::default(), session_atoms(session, scan))
-        .files()
-        .into_iter()
-        .map(|f| {
-            Entry::text(
-                &format!("twobody/modes/{}", f.name),
-                f.contents,
-                f.media_type,
-                &f.description,
-            )
+/// The PMF as shown, with the session's cosolute; as scanned if that
+/// fails, as the web then shows the scan's own.
+fn shown_pmf(scan: &ScanArchive, session: &Session) -> Vec<crate::report::PmfPoint> {
+    scan.thermodynamics(session.contact)
+        .map(|(points, _)| points)
+        .unwrap_or_else(|e| {
+            log::warn!("PMF saved without the cosolute: {e:#}");
+            scan.points.clone()
         })
-        .collect()
+}
+
+/// Binding modes, with all-atom models if the session kept the scanned
+/// structures, ranked with the session's cosolute as the PMF was shown.
+fn mode_entries(scan: &ScanArchive, session: &Session) -> Vec<Entry<'static>> {
+    let spec = ModeSpec::with_cosolute(session.contact);
+    // Fails only for contact areas missing or not matching the table, which
+    // the web refuses on load; the rest of the session is still worth saving.
+    ModeExport::new(scan, spec, session_atoms(session, scan)).map_or_else(
+        |e| {
+            log::warn!("Binding modes left out of the session: {e:#}");
+            Vec::new()
+        },
+        |export| export.files().into_iter().map(mode_entry).collect(),
+    )
+}
+
+fn mode_entry(f: ModeFile) -> Entry<'static> {
+    Entry::text(
+        &format!("twobody/modes/{}", f.name),
+        f.contents,
+        f.media_type,
+        &f.description,
+    )
 }
 
 pub fn manybody(run: &RunRecord) -> Vec<Entry<'static>> {

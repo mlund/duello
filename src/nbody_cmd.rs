@@ -60,14 +60,8 @@ pub struct NBodyArgs {
     /// more often by default
     #[arg(long)]
     centres_only: bool,
-    /// Cosolute transfer free energy per contact area and molarity, ε
-    /// (kJ·mol⁻¹·Å⁻²·M⁻¹); adds −ε·C₃·A per pair (needs a `scan --contact`).
-    /// Positive for an excluded cosolute, which attracts
-    #[arg(long, requires = "contact_molarity", allow_hyphen_values = true)]
-    contact_epsilon: Option<f64>,
-    /// Cosolute molarity C₃ (mol/L) for the contact term
-    #[arg(long, requires = "contact_epsilon")]
-    contact_molarity: Option<f64>,
+    #[command(flatten)]
+    contact: crate::contact_args::ContactArgs,
     /// Output prefix: writes PREFIX.csv, PREFIX.rdf.csv (g(r)) and PREFIX.traj
     #[arg(short = 'o', long, default_value = "nbody")]
     output: PathBuf,
@@ -153,9 +147,7 @@ fn spec(args: &NBodyArgs) -> Result<RunSpec> {
         diameter: args.msa_diameter,
         debye_length: args.msa_debye_length,
     };
-    if let (Some(epsilon), Some(molarity)) = (args.contact_epsilon, args.contact_molarity) {
-        spec.contact = duello::contact::CosoluteContact::new(epsilon, molarity)?;
-    }
+    spec.contact = args.contact.or(spec.contact)?;
     Ok(spec)
 }
 

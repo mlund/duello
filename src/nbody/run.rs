@@ -254,6 +254,7 @@ impl NBodyRun {
     ) -> Result<Self> {
         check_inputs(archive, &spec)?;
         let table = archive.table_with(spec.contact)?.into_owned();
+        archive.log_cosolute(spec.contact);
         let energy = Arc::new(PairEnergy::new(table)?);
         let l = box_length(spec.n_bodies, spec.molarity);
         // Larger steps add nothing, so a start beyond them is clamped.

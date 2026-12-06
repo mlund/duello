@@ -12,6 +12,7 @@
 // See the license for the specific language governing permissions and
 // limitations under the license.
 
+mod contact_args;
 mod modes_cmd;
 mod nbody_cmd;
 
