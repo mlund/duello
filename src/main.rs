@@ -501,7 +501,7 @@ fn save_generated(inputs: &[&PathBuf], generated: Option<&CgSystem>) -> Result<(
         std::fs::write(format!("{stem}.xyz"), xyz)?;
     }
     let top = format!("{}_topology.yaml", stems[0]);
-    std::fs::write(&top, &cg.topology)?;
+    std::fs::write(&top, duello::system::topology_yaml(cg)?)?;
     info!("Coarse-grained → {}.xyz + {top}", stems.join(".xyz, "));
     Ok(())
 }

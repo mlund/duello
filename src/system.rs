@@ -19,6 +19,7 @@ use crate::archive::Multipole;
 use crate::energy::PairMatrix;
 use crate::structure::Structure;
 use anyhow::{Context, Result};
+use faunus::coarse_grained::CoarseGrained;
 use faunus::energy::NonbondedMatrix;
 use faunus::interatomic::coulomb::{IonicStrength, Medium, Temperature};
 use faunus::topology::{self, Topology};
@@ -144,7 +145,7 @@ enum TopologyOrigin {
     /// User file: may `include:` force-field files relative to itself.
     File(PathBuf),
     /// Coarse-grained in memory; self-contained.
-    Generated(cgkitten::CgSystem),
+    Generated(cgkitten::CgSystem, Box<CoarseGrained>),
 }
 
 impl TopologyOrigin {
@@ -152,13 +153,14 @@ impl TopologyOrigin {
         let medium = Some(medium.clone());
         match self {
             Self::File(path) => NonbondedMatrix::from_file(path, topology, medium),
-            Self::Generated(cg) => NonbondedMatrix::from_str(&cg.topology, topology, medium),
+            // Generated pairs have no Coulomb term, so the medium has nothing to set.
+            Self::Generated(_, coarse) => coarse.nonbonded(topology),
         }
     }
 
     fn into_generated(self) -> Option<cgkitten::CgSystem> {
         match self {
-            Self::Generated(cg) => Some(cg),
+            Self::Generated(cg, _) => Some(cg),
             Self::File(_) => None,
         }
     }
@@ -243,8 +245,9 @@ impl Loaded {
     }
 
     pub(crate) fn from_generated(cg: cgkitten::CgSystem) -> Result<Self> {
+        let coarse = CoarseGrained::try_from(&cg.model)?;
         // Self-contained, so there is no file to resolve relative paths against.
-        let topology = finalized(Topology::from_str_partial(&cg.topology)?, Path::new("."))?;
+        let topology = finalized(coarse.topology().clone(), Path::new("."))?;
         let structures = cg
             .xyz
             .iter()
@@ -253,10 +256,18 @@ impl Loaded {
         Ok(Self {
             structures,
             topology,
-            origin: TopologyOrigin::Generated(cg),
+            origin: TopologyOrigin::Generated(cg, Box::new(coarse)),
             multipoles: Vec::new(),
         })
     }
+}
+
+/// Faunus YAML for a coarse-grained system: its atom kinds and pair potentials.
+///
+/// # Errors
+/// If the model's pair rules can't be expressed in faunus input.
+pub fn topology_yaml(cg: &cgkitten::CgSystem) -> Result<String> {
+    CoarseGrained::try_from(&cg.model)?.to_yaml()
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
