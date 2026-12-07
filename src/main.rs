@@ -209,7 +209,7 @@ pub enum Backend {
 impl Backend {
     const fn engine(self, grid: GridSpec) -> Engine {
         match self {
-            Self::Auto => Engine::Auto(grid),
+            Self::Auto => Engine::Auto(Some(grid)),
             Self::Grid => Engine::Grid(grid),
             Self::Gpu => Engine::Gpu,
             Self::Simd => Engine::Simd,

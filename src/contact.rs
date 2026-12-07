@@ -399,17 +399,31 @@ impl ContactPass {
         (done + self.slab.len(), total)
     }
 
+    /// [`step`](Self::step), then reports it; false once none are left.
+    ///
+    /// # Errors
+    /// If `on_progress` cancels, or the GPU fails.
+    pub(crate) async fn step_reporting(
+        &mut self,
+        on_progress: OnContactProgress<'_>,
+    ) -> Result<bool> {
+        if !self.step().await? {
+            return Ok(false);
+        }
+        if let Some(report) = on_progress {
+            let (done, total) = self.progress();
+            anyhow::ensure!(report(done, total).is_continue(), "Scan cancelled");
+        }
+        Ok(true)
+    }
+
     /// Steps to the end, reporting each step.
     ///
     /// # Errors
     /// If `on_progress` cancels, or the GPU fails.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn run(&mut self, on_progress: OnContactProgress<'_>) -> Result<()> {
-        while self.step().await? {
-            if let Some(report) = on_progress {
-                let (done, total) = self.progress();
-                anyhow::ensure!(report(done, total).is_continue(), "contact pass cancelled");
-            }
-        }
+        while self.step_reporting(on_progress).await? {}
         Ok(())
     }
 
