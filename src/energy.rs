@@ -14,7 +14,6 @@
 
 use crate::structure::Structure;
 use crate::Vector3;
-use faunus::interatomic::coulomb::pairwise::{MultipolePotential as _, Plain};
 use faunus::interatomic::coulomb::permittivity::ConstantPermittivity;
 use faunus::interatomic::coulomb::{DebyeLength as _, Medium};
 use faunus::interatomic::twobody::{IsotropicTwobodyEnergy, SplineConfig, SplinedPotential};
@@ -436,13 +435,6 @@ fn single_atom_analytical_coulomb(
                 (atom_pos - pos).norm_squared(),
             )
         })
-        .sum()
-}
-
-/// Calculate accumulated electric potential at point `r` due to charges in `structure`
-pub fn electric_potential(structure: &Structure, r: &Vector3, multipole: &Plain) -> f64 {
-    std::iter::zip(structure.pos.iter(), structure.charges.iter())
-        .map(|(pos, charge)| multipole.ion_potential(*charge, (pos - r).norm()))
         .sum()
 }
 
