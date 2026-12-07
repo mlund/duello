@@ -76,9 +76,9 @@ impl Default for SplineOptions {
 /// Which energy backend fills the table.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Engine {
-    /// The grid on a GPU, else the GPU pair kernel; natively SIMD without a
-    /// GPU. Promises a scan where a slower backend works.
-    Auto(GridSpec),
+    /// The grid (if given) on a GPU, else the GPU pair kernel; natively SIMD
+    /// without a GPU. Promises a scan where a slower backend works.
+    Auto(Option<GridSpec>),
     /// Short-range maps on a GPU: fastest, B₂ within a few percent.
     Grid(GridSpec),
     /// Splined pairs on a GPU.
@@ -365,8 +365,8 @@ fn contact_surface(
 
 /// Same input and chains: B then reuses A's coarse-graining, and the table
 /// gets the homodimer's symmetry. Canonical paths, so `x.cif` and `./x.cif`
-/// count as one molecule.
-fn same_molecule([a, b]: &[Source; 2], [chains_a, chains_b]: [&[String]; 2]) -> bool {
+/// count as one molecule. Public so a front end can tell before scanning.
+pub fn same_molecule([a, b]: &[Source; 2], [chains_a, chains_b]: [&[String]; 2]) -> bool {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let same = match (a, b) {
         (Source::File(a), Source::File(b)) => canonical(a) == canonical(b),
@@ -441,17 +441,19 @@ async fn auto_backend(
     b: Structure,
     splines: &SplinedPotentials,
     coulomb: &CoulombParams,
-    spec: GridSpec,
+    spec: Option<GridSpec>,
 ) -> anyhow::Result<AnyBackend> {
     #[cfg(not(target_arch = "wasm32"))]
     if !crate::backend::gpu_context::GpuContext::is_available_async().await {
         log::info!("No GPU available, using SIMD backend");
         return Ok(AnyBackend::Simd(SimdBackend::new(a, b, splines, coulomb)));
     }
-    let grid = GridBackend::try_new_async(a.clone(), b.clone(), splines, coulomb, spec);
-    if let Some(grid) = grid.await {
-        log::info!("GPU found; using the grid backend");
-        return Ok(AnyBackend::Grid(grid));
+    if let Some(spec) = spec {
+        let grid = GridBackend::try_new_async(a.clone(), b.clone(), splines, coulomb, spec);
+        if let Some(grid) = grid.await {
+            log::info!("GPU found; using the grid backend");
+            return Ok(AnyBackend::Grid(grid));
+        }
     }
     Ok(AnyBackend::Gpu(
         GpuBackend::new_async(a, b, splines, coulomb).await?,
@@ -522,16 +524,17 @@ impl ContactSteps {
         &self.output
     }
 
-    /// Tabulates more contact poses: poses done and in all, or None once
-    /// there are none left. Awaiting a GPU step yields to the browser.
+    /// Tabulates and reports more contact poses; false once none are left.
+    /// Awaiting a GPU step yields to the browser.
     ///
     /// # Errors
-    /// If the GPU fails.
-    pub async fn step(&mut self) -> anyhow::Result<Option<(usize, usize)>> {
+    /// If `on_progress` cancels, or the GPU fails.
+    pub async fn step(&mut self, on_progress: OnProgress<'_>) -> anyhow::Result<bool> {
         let Some(pass) = &mut self.contact else {
-            return Ok(None);
+            return Ok(false);
         };
-        Ok(pass.step().await?.then(|| pass.progress()))
+        let contacts = |done, total| report(on_progress, ScanProgress::Contacts { done, total });
+        pass.step_reporting(Some(&contacts)).await
     }
 
     /// Runs the contact pass to the end, reporting each step.
@@ -539,18 +542,11 @@ impl ContactSteps {
     /// # Errors
     /// If `on_progress` cancels, or the GPU fails.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn complete(self, on_progress: OnProgress) -> anyhow::Result<ScanOutput> {
-        pollster::block_on(self.finish_reporting(on_progress))
-    }
-
-    async fn finish_reporting(mut self, on_progress: OnProgress<'_>) -> anyhow::Result<ScanOutput> {
-        while let Some((done, total)) = self.step().await? {
-            let progress = ScanProgress::Contacts { done, total };
-            anyhow::ensure!(
-                report(on_progress, progress).is_continue(),
-                "Scan cancelled"
-            );
-        }
+    pub fn complete(mut self, on_progress: OnProgress) -> anyhow::Result<ScanOutput> {
+        pollster::block_on(async {
+            while self.step(on_progress).await? {}
+            anyhow::Ok(())
+        })?;
         self.into_output()
     }
 
@@ -572,15 +568,15 @@ impl ContactSteps {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::archive::ScanSettings;
     use crate::system::Source;
-    pub(crate) use crate::test_support::{pdb, two_chains};
+    use crate::test_support::{pdb, two_chains};
     use crate::Subdivision;
 
     /// Short peptides scanned coarsely, so a test takes a fraction of a second.
-    pub(crate) fn settings() -> ScanSettings {
+    fn settings() -> ScanSettings {
         ScanSettings {
             ph: 7.0,
             model: "calvados3".into(),
@@ -600,7 +596,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn request<'a>(pdbs: [&'a [u8]; 2]) -> PairScanRequest<'a> {
+    fn request<'a>(pdbs: [&'a [u8]; 2]) -> PairScanRequest<'a> {
         PairScanRequest {
             molecules: pdbs.map(Source::PdbBytes),
             chains: [&[], &[]],
@@ -616,7 +612,7 @@ pub(crate) mod tests {
     }
 
     /// Through a saved session, as the web app would reopen it.
-    pub(crate) fn reloaded(archive: &ScanArchive) -> ScanArchive {
+    fn reloaded(archive: &ScanArchive) -> ScanArchive {
         let bundle = crate::bundle::Bundle {
             scan: Some(archive.clone()),
             ..Default::default()
@@ -774,11 +770,16 @@ pub(crate) mod tests {
         let spec = GridSpec::default();
         assert_eq!(ran(Engine::Simd).unwrap(), ScanBackend::Simd);
         if crate::backend::test_support::no_gpu() {
-            assert_eq!(ran(Engine::Auto(spec)).unwrap(), ScanBackend::Simd);
+            assert_eq!(ran(Engine::Auto(Some(spec))).unwrap(), ScanBackend::Simd);
+            assert_eq!(ran(Engine::Auto(None)).unwrap(), ScanBackend::Simd);
             assert!(ran(Engine::Grid(spec)).is_err());
             assert!(ran(Engine::Gpu).is_err());
         } else {
-            assert_eq!(ran(Engine::Auto(spec)).unwrap(), ScanBackend::Grid(spec));
+            assert_eq!(
+                ran(Engine::Auto(Some(spec))).unwrap(),
+                ScanBackend::Grid(spec)
+            );
+            assert_eq!(ran(Engine::Auto(None)).unwrap(), ScanBackend::Gpu);
             assert_eq!(ran(Engine::Grid(spec)).unwrap(), ScanBackend::Grid(spec));
             assert_eq!(ran(Engine::Gpu).unwrap(), ScanBackend::Gpu);
         }
@@ -861,6 +862,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// The browser's path reports every R-bin, and Stop works through it.
+    #[test]
+    fn the_async_energy_pass_reports_and_can_be_stopped() {
+        let peptide = pdb(&["LYS", "GLU"]);
+        let scan = PairScan::prepare(request([&peptide, &peptide])).unwrap();
+        let run = |on: &dyn Fn(ScanProgress) -> ControlFlow<()>| {
+            pollster::block_on(scan.run_async(Engine::Reference, Some(on)))
+        };
+        let bins = std::cell::Cell::new(0);
+        let count = |p| {
+            if let ScanProgress::Energies(e) = p {
+                bins.set(e.done);
+            }
+            ControlFlow::Continue(())
+        };
+        let archive = run(&count).unwrap().finish().unwrap();
+        assert_eq!(bins.get(), archive.table.n_r);
+        let Err(err) = run(&|_| ControlFlow::Break(())) else {
+            panic!("Stop should cancel");
+        };
+        assert_eq!(err.to_string(), "Scan cancelled");
+    }
+
     #[test]
     fn the_energy_pass_is_complete_before_the_contact_pass() {
         let peptide = pdb(&["LEU", "LYS", "LEU"]);
@@ -883,7 +907,7 @@ pub(crate) mod tests {
         let scan = PairScan::prepare(contact_request(&peptide)).unwrap();
         let sync = scan.run(Engine::Reference, None).unwrap().archive;
         let mut steps = pollster::block_on(scan.run_async(Engine::Reference, None)).unwrap();
-        while pollster::block_on(steps.step()).unwrap().is_some() {}
+        while pollster::block_on(steps.step(None)).unwrap() {}
         let not_sync = steps.finish().unwrap();
         assert!(not_sync.contact.is_some());
         let bytes = crate::bundle::scan_bytes;

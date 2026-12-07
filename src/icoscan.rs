@@ -12,13 +12,11 @@
 // See the license for the specific language governing permissions and
 // limitations under the license.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::backend::EnergyBackend;
 #[cfg(any(feature = "cli", test))]
 use crate::structure::Structure;
-use crate::{
-    backend::{EnergyBackend, PoseParams},
-    report::PmfPoint,
-    Sample, Vector3,
-};
+use crate::{backend::PoseParams, report::PmfPoint, Sample, Vector3};
 use icotable::{AdaptiveBuilder, Subdivision, Table6DAdaptive};
 use icotable::{TableMetadata, TailCorrectionTerm};
 use std::ops::ControlFlow;
@@ -132,7 +130,7 @@ pub(crate) fn omega_step(subdivision: Subdivision, max_n_div: usize) -> f64 {
 }
 
 /// Build the adaptive 6D table builder for `params` and log its resolution.
-/// Shared by the sync ([`compute_scan`]) and async ([`compute_scan_async`])
+/// Shared by the sync (`compute_scan`) and async ([`compute_scan_async`])
 /// entry points so the scheme-aware ω/vertex derivation and the reach check
 /// stay single-sourced.
 fn make_6d_builder(params: &ScanParams) -> anyhow::Result<AdaptiveBuilder> {
@@ -159,7 +157,7 @@ fn make_6d_builder(params: &ScanParams) -> anyhow::Result<AdaptiveBuilder> {
     Ok(builder)
 }
 
-/// Fails, before any work, where [`compute_scan`] would refuse `params`.
+/// Fails, before any work, where `compute_scan` would refuse `params`.
 /// Builds only the angular meshes; slabs stay empty.
 pub(crate) fn validate(params: &ScanParams) -> anyhow::Result<()> {
     make_6d_builder(params).map(drop)
@@ -184,6 +182,7 @@ fn ensure_complete(params: &ScanParams, builder: &AdaptiveBuilder) -> anyhow::Re
 }
 
 /// Run the 6D scan computation, returning raw results without I/O.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn compute_scan<B: EnergyBackend + Sync>(
     params: &ScanParams,
     backend: &B,
@@ -400,6 +399,7 @@ impl<'a> SlabGrid<'a> {
     }
 
     /// The slab at ω-bin `oi`, scoring poses one at a time without buffering them.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn slab(&self, r: f64, oi: usize, energy: impl Fn(&PoseParams) -> f64) -> Vec<f64> {
         self.fill(self.pairs().map(|vv| energy(&self.pose(r, oi, vv))))
     }
