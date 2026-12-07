@@ -23,24 +23,21 @@ use clap::{Parser, Subcommand};
 use duello::{
     archive::ScanSettings,
     backend::grid::{GridSpec, DEFAULT_ENERGY_CAP, DEFAULT_GRID_SPACING},
-    energy,
     pair_scan::{Engine, PairScan, PairScanRequest, ScanExtras, SplineOptions},
     report,
-    structure::{pqr_write_atom, Structure},
+    structure::Structure,
     system::{CgOptions, PairSpec, PairSystem, Source},
-    Adaptive3DBuilder, IcoTable2D, Sample, SphericalCoord, UnitQuaternion, Vector3,
+    Adaptive3DBuilder, Sample, Vector3,
 };
-use faunus::interatomic::coulomb::{pairwise::Plain, DebyeLength, Medium, Salt};
+use faunus::interatomic::coulomb::{Medium, Salt};
 use faunus::interatomic::twobody::GridType;
-use faunus::topology::{FindByName, Topology};
+use faunus::topology::FindByName;
 use itertools::Itertools;
 use std::process::ExitCode;
-use std::{f64::consts::PI, fs::File, io::Write, ops::Neg, path::PathBuf};
+use std::{fs::File, io::Write, path::PathBuf};
 extern crate pretty_env_logger;
 #[macro_use]
 extern crate log;
-use iter_num_tools::arange;
-use rand::Rng;
 
 /// Coarse-graining policy for PDB/CIF input
 #[derive(Clone, clap::ValueEnum)]
@@ -246,49 +243,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    Dipole {
-        /// Path to first XYZ file
-        #[arg(short = 'o', long)]
-        output: PathBuf,
-        /// Dipole moment strength
-        #[arg(short = 'm')]
-        mu: f64,
-        /// Angular resolution in radians
-        #[arg(short = 'r', long, default_value = "0.1")]
-        resolution: f64,
-        /// Minimum mass center distance
-        #[arg(long)]
-        rmin: f64,
-        /// Maximum mass center distance
-        #[arg(long)]
-        rmax: f64,
-        /// Mass center distance step
-        #[arg(long)]
-        dr: f64,
-    },
-
-    Potential {
-        /// Path to first XYZ file
-        #[arg(short = '1', long)]
-        mol1: PathBuf,
-        /// Angular resolution in radians
-        #[arg(short = 'r', long, default_value = "0.1")]
-        resolution: f64,
-        /// Radius around center of mass to scan to calc. potentil (angstroms)
-        #[arg(long)]
-        radius: f64,
-        /// YAML file with atom definitions (names, charges, etc.)
-        #[arg(short = 'p', long = "top")]
-        topology: PathBuf,
-        /// Ionic strength (mol/L) setting the Debye length for titration, the
-        /// pair energy and the HSY reference; estimate it yourself, e.g. from free salt.
-        #[arg(short = 'M', long, visible_alias = "molarity", default_value = "0.1")]
-        ionic_strength: f64,
-        /// Temperature in K
-        #[arg(short = 'T', long, default_value = "298.15")]
-        temperature: f64,
-    },
-
     /// Scan angles and tabulate energy between a rigid body and a single atom
     AtomScan {
         /// Path to structure file (XYZ, PDB, or mmCIF)
@@ -770,168 +724,6 @@ fn do_atom_scan(cmd: &Commands) -> Result<()> {
     Ok(())
 }
 
-fn do_dipole(cmd: &Commands) -> Result<()> {
-    let Commands::Dipole {
-        output,
-        mu: dipole_moment,
-        resolution,
-        rmin,
-        rmax,
-        dr,
-    } = cmd
-    else {
-        panic!("Unexpected command");
-    };
-    let distances: Vec<f64> = iter_num_tools::arange(*rmin..*rmax, *dr).collect();
-    let n_points = (4.0 * PI / resolution.powi(2)).round() as usize;
-    let mut icotable = IcoTable2D::<f64>::from_min_points(n_points)?;
-    let resolution = (4.0 * PI / icotable.len() as f64).sqrt();
-    log::info!(
-        "Requested {} points on a sphere; got {} -> new resolution = {:.3}",
-        n_points,
-        icotable.len(),
-        resolution
-    );
-
-    let mut dipole_file = File::create(output)?;
-    writeln!(dipole_file, "# R/Å w_vertex w_exact w_interpolated")?;
-
-    let charge = 1.0;
-    let bjerrum_len = 7.0;
-
-    // for each ion-dipole separation, calculate the partition function and free energy
-    for radius in distances {
-        // exact exp. energy at a given point, exp(-βu)
-        let exact_exp_energy = |_, p: &Vector3| {
-            let (_r, theta, _phi) = SphericalCoord::from_cartesian(*p).into();
-            let field = bjerrum_len * charge / radius.powi(2);
-            let energy_in_kt = field * dipole_moment * theta.cos();
-            energy_in_kt.neg().exp()
-        };
-        icotable.clear_vertex_data();
-        icotable.set_vertex_data(exact_exp_energy)?;
-
-        // Q summed from exact data at each vertex
-        let partition_function = icotable.vertex_data().sum::<f64>() / icotable.len() as f64;
-
-        // analytical solution to angular average of exp(-βu)
-        let field = -bjerrum_len * charge / radius.powi(2);
-        let exact_free_energy = ((field * dipole_moment).sinh() / (field * dipole_moment))
-            .ln()
-            .neg();
-
-        // rotations to apply to vertices of a new icosphere used for sampling interpolated points
-        let mut rng = rand::thread_rng();
-        let quaternions: Vec<UnitQuaternion> = (0..20)
-            .map(|_| {
-                let point = faunus::transform::random_unit_vector(&mut rng);
-                UnitQuaternion::from_axis_angle(
-                    &nalgebra::Unit::new_normalize(point),
-                    rng.gen_range(0.0..PI),
-                )
-            })
-            .collect();
-
-        // Sample interpolated points using a randomly rotate icospheres
-        let mut rotated_icosphere = IcoTable2D::<f64>::from_min_points(1000)?;
-        let mut partition_func_interpolated = 0.0;
-
-        for q in &quaternions {
-            rotated_icosphere.transform_vertex_positions(|v| q.transform_vector(v));
-            partition_func_interpolated += rotated_icosphere
-                .iter()
-                .map(|(pos, _)| icotable.interpolate(pos))
-                .sum::<f64>()
-                / rotated_icosphere.len() as f64;
-        }
-        partition_func_interpolated /= quaternions.len() as f64;
-
-        writeln!(
-            dipole_file,
-            "{:.5} {:.5} {:.5} {:.5}",
-            radius,
-            partition_function.ln().neg(),
-            exact_free_energy,
-            partition_func_interpolated.ln().neg(),
-        )?;
-    }
-    Ok(())
-}
-
-// Calculate electric potential at points on a sphere around a molecule
-fn do_potential(cmd: &Commands) -> Result<()> {
-    let Commands::Potential {
-        mol1,
-        resolution,
-        radius,
-        topology,
-        ionic_strength,
-        temperature,
-    } = cmd
-    else {
-        panic!("Unexpected command");
-    };
-    let mut topology = Topology::from_file_partial(topology)?;
-    faunus::topology::set_missing_epsilon(topology.atomkinds_mut(), 2.479);
-
-    let structure = Structure::from_xyz(mol1, topology.atomkinds())?;
-
-    let n_points = (4.0 * PI / resolution.powi(2)).round() as usize;
-    let vertices = duello::make_icosphere_vertices(n_points)?;
-    let resolution = (4.0 * PI / vertices.len() as f64).sqrt();
-    log::info!(
-        "Requested {} points on a sphere; got {} -> new resolution = {:.2}",
-        n_points,
-        vertices.len(),
-        resolution
-    );
-
-    // Electrolyte background
-    let medium = Medium::salt_water(*temperature, Salt::SodiumChloride, *ionic_strength);
-    let multipole = Plain::new(f64::INFINITY, medium.debye_length());
-
-    let icotable = IcoTable2D::<f64>::from_min_points(n_points)?;
-    icotable.set_vertex_data(|_, v| {
-        energy::electric_potential(&structure, &v.scale(*radius), &multipole)
-    })?;
-
-    File::create("pot_at_vertices.dat")?.write_fmt(format_args!("{icotable}"))?;
-
-    // Make PQR file illustrating the electric potential at each vertex
-    let mut pqr_file = File::create("potential.pqr")?;
-    for (vertex_pos, data) in std::iter::zip(icotable.iter_positions(), icotable.vertex_data()) {
-        pqr_write_atom(&mut pqr_file, 1, &vertex_pos.scale(*radius), *data, 2.0)?;
-    }
-
-    // Compare interpolated and exact potential linearly in angular space
-    let mut pot_angles_file = File::create("pot_at_angles.dat")?;
-    let mut pqr_file = File::create("potential_angles.pqr")?;
-    writeln!(pot_angles_file, "# theta phi interpolated exact relerr")?;
-    for theta in arange(0.0001..PI, resolution) {
-        for phi in arange(0.0001..2.0 * PI, resolution) {
-            let point: Vector3 = SphericalCoord::new(1.0, theta, phi).into();
-            let interpolated = icotable.interpolate(&point);
-            let exact = energy::electric_potential(&structure, &point.scale(*radius), &multipole);
-            pqr_write_atom(&mut pqr_file, 1, &point.scale(*radius), exact, 2.0)?;
-            let rel_err = (interpolated - exact) / exact;
-            let abs_err = (interpolated - exact).abs();
-            if abs_err > 0.05 {
-                log::debug!(
-                    "Potential at theta={theta:.3} phi={phi:.3} is {interpolated:.4} (exact: {exact:.4}) abs. error {abs_err:.4}"
-                );
-                let face = icotable.nearest_face(&point);
-                let bary = icotable.naive_barycentric(&point, &face);
-                log::debug!("Face: {face:?} Barycentric: {bary:?}\n");
-            }
-            writeln!(
-                pot_angles_file,
-                "{theta:.3} {phi:.3} {interpolated:.4} {exact:.4} {rel_err:.4}"
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn do_diffusion(cmd: &Commands) -> Result<()> {
     let Commands::Diffusion {
         table: table_path,
@@ -1096,9 +888,7 @@ fn do_main() -> Result<()> {
         Some(cmd) => match cmd {
             Commands::AtomScan { .. } => do_atom_scan(&cmd)?,
             Commands::Diffusion { .. } => do_diffusion(&cmd)?,
-            Commands::Dipole { .. } => do_dipole(&cmd)?,
             Commands::Scan { .. } => do_scan(&cmd)?,
-            Commands::Potential { .. } => do_potential(&cmd)?,
             Commands::Nbody(args) => nbody_cmd::run_nbody(&args)?,
             Commands::NbodyExpand(args) => nbody_cmd::run_expand(&args)?,
             Commands::Modes(args) => modes_cmd::run_modes(&args)?,
@@ -1129,22 +919,35 @@ mod tests {
         for flag in ["--molarity", "--ionic-strength"] {
             let args = [
                 "duello",
-                "potential",
+                "atom-scan",
                 "-1",
                 "a.xyz",
-                "--radius",
+                "--atom",
+                "Na",
+                "--rmin",
                 "5",
-                "--top",
-                "t.yaml",
+                "--rmax",
+                "9",
+                "--dr",
+                "1",
                 flag,
                 "0.03",
             ];
-            let Some(Commands::Potential { ionic_strength, .. }) =
+            let Some(Commands::AtomScan { ionic_strength, .. }) =
                 Cli::try_parse_from(args).unwrap().command
             else {
                 unreachable!()
             };
             assert_eq!(ionic_strength, 0.03, "{flag}");
+        }
+    }
+
+    /// Unmaintained, so removed (gh #89).
+    #[test]
+    fn dipole_and_potential_are_gone() {
+        for command in ["dipole", "potential"] {
+            assert!(Cli::try_parse_from(["duello", command])
+                .is_err_and(|e| { e.kind() == clap::error::ErrorKind::InvalidSubcommand }));
         }
     }
 }

@@ -346,22 +346,6 @@ fn from_xyz_line(line: &str) -> Result<(String, Vector3)> {
     ))
 }
 
-/// Write single ATOM record in PQR file stream
-pub fn pqr_write_atom(
-    stream: &mut impl std::io::Write,
-    atom_id: usize,
-    pos: &Vector3,
-    charge: f64,
-    radius: f64,
-) -> Result<()> {
-    writeln!(
-        stream,
-        "ATOM  {:5} {:4.4} {:4.3}{:5}    {:8.3} {:8.3} {:8.3} {:.3} {:.3}",
-        atom_id, "A", "AAA", 1, pos.x, pos.y, pos.z, charge, radius
-    )?;
-    Ok(())
-}
-
 /// Ancient AAM file format from Faunus
 #[derive(Debug, Default)]
 pub struct AminoAcidModelRecord {
