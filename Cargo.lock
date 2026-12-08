@@ -297,10 +297,11 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cgkitten"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d5dd4482343e048c665a8ebe9edffd7650a5ce1b9c8b264c7621bcd3e5f86ff"
+checksum = "d8b4d9ca718440257dc27a9f6027ea9b47116f648dec02cc1281d95bf55b745b"
 dependencies = [
+ "interatomic",
  "log",
  "rand",
 ]
@@ -1026,10 +1027,11 @@ dependencies = [
 [[package]]
 name = "faunus"
 version = "3.0.0-beta.3"
-source = "git+https://github.com/mlund/faunus-rs.git#f0701d8b69f2f71a9600caf03ff78f4cf581fd4c"
+source = "git+https://github.com/mlund/faunus-rs.git#81dc8239c872e0d20a8439fd2eb9c5f086ba3ce6"
 dependencies = [
  "anyhow",
  "average 0.13.1",
+ "cgkitten",
  "derive-getters",
  "derive_builder",
  "derive_more",
@@ -1770,7 +1772,8 @@ dependencies = [
 [[package]]
 name = "interatomic"
 version = "0.7.0"
-source = "git+https://github.com/mlund/interatomic.git#5b48ed229038f372d2b66c223fb701772ffce699"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0582ef5694935f943ddee71cb8e708810148ded20ed678adfb1799672391f09e"
 dependencies = [
  "bytemuck",
  "coulomb",

@@ -424,7 +424,7 @@ fn load(
 /// A topology file replaces coarse-graining, so it is the topology to keep.
 fn topology_yaml(system: &PairSystem, file: Option<&Path>) -> anyhow::Result<String> {
     Ok(match (&system.generated, file) {
-        (Some(cg), _) => cg.topology.clone(),
+        (Some(cg), _) => crate::system::topology_yaml(cg)?,
         (None, Some(file)) => std::fs::read_to_string(file)?,
         (None, None) => String::new(),
     })
@@ -727,6 +727,32 @@ mod tests {
         let archive = reloaded(&reference(req));
         assert_eq!(archive.settings.coulomb_cutoff, Some(10.0));
         assert!(archive.table.metadata.unwrap().tail_terms.is_empty());
+    }
+
+    /// Invariant: a coarse-grained archive's topology rebuilds the kinds it scanned,
+    /// with pair potentials faunus can read back.
+    #[test]
+    fn a_generated_archive_topology_parses() {
+        use faunus::topology::Topology;
+        // Titrated, so charges have more digits than a 4-decimal print keeps.
+        let cif = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/calvados3/2CDS.cif");
+        let req = PairScanRequest {
+            molecules: [Source::File(&cif), Source::File(&cif)],
+            ..request([&[], &[]])
+        };
+        let scan = PairScan::prepare(req).unwrap();
+        let yaml = &scan.topology_yaml;
+        let mut parsed = Topology::from_str_partial(yaml).unwrap();
+        parsed.finalize_atoms().unwrap();
+        faunus::topology::set_missing_epsilon(parsed.atomkinds_mut(), 2.479);
+        faunus::energy::NonbondedMatrix::from_str(yaml, &parsed, None).unwrap();
+        let summary = |t: &Topology| -> Vec<_> {
+            t.atomkinds()
+                .iter()
+                .map(|k| (k.name().to_owned(), k.charge(), k.sigma(), k.epsilon()))
+                .collect()
+        };
+        assert_eq!(summary(&parsed), summary(&scan.system.topology));
     }
 
     /// Without coarse-graining the file defined the system, so the archive keeps it.

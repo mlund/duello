@@ -288,7 +288,7 @@ fn coarse_grain(pdb: &[u8], spec: &MoleculeSpec) -> Result<Vec<Bead>> {
     keep_chains(beads, &spec.chains)
 }
 
-/// Goes through the scan's YAML → faunus topology route, so σ, ε, λ and merged
+/// Goes through the scan's faunus topology route, so σ, ε, λ and merged
 /// charges are the ones a scan of this structure would use.
 fn build(
     beads: &[Bead],
