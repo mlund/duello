@@ -3,9 +3,7 @@
 
 use anyhow::{ensure, Context, Result};
 use duello::bundle::Bundle;
-use duello::nbody::{
-    trajectory, MsaOverrides, NBodyRun, Progress, RunSpec, Stage,
-};
+use duello::nbody::{trajectory, MsaOverrides, NBodyRun, Progress, Radiation, RunSpec, Stage};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +58,16 @@ pub struct NBodyArgs {
     /// more often by default
     #[arg(long)]
     centres_only: bool,
+    /// Radiation that I(q) and P(q) are for
+    #[arg(long, value_enum, default_value = "xray")]
+    radiation: RadiationArg,
+    /// D₂O fraction of the solvent, x_D in [0, 1]; neutrons only
+    #[arg(long, required_if_eq("radiation", "neutron"))]
+    d2o: Option<f64>,
+    /// Fraction of labile H that exchanges with the solvent, φ in [0, 1];
+    /// neutrons only [default: 0.9]
+    #[arg(long)]
+    exchange: Option<f64>,
     #[command(flatten)]
     contact: crate::contact_args::ContactArgs,
     /// Output prefix: writes PREFIX.csv, PREFIX.rdf.csv (g(r)) and PREFIX.traj
@@ -67,6 +75,12 @@ pub struct NBodyArgs {
     output: PathBuf,
     #[command(flatten)]
     dynamic: dynamic::DynamicArgs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+enum RadiationArg {
+    Xray,
+    Neutron,
 }
 
 impl NBodyArgs {
@@ -148,7 +162,26 @@ fn spec(args: &NBodyArgs) -> Result<RunSpec> {
         debye_length: args.msa_debye_length,
     };
     spec.contact = args.contact.or(spec.contact)?;
+    spec.radiation = radiation(args)?;
     Ok(spec)
+}
+
+/// The solvent flags mean nothing for X-rays, so giving them there is an
+/// error rather than silently ignored.
+pub(crate) fn radiation(args: &NBodyArgs) -> Result<Radiation> {
+    match args.radiation {
+        RadiationArg::Neutron => {
+            let d2o = args.d2o.context("--radiation neutron needs --d2o")?;
+            Radiation::neutron(d2o, args.exchange)
+        }
+        RadiationArg::Xray => {
+            ensure!(
+                args.d2o.is_none() && args.exchange.is_none(),
+                "--d2o and --exchange need --radiation neutron"
+            );
+            Ok(Radiation::Xray)
+        }
+    }
 }
 
 /// Appends rather than `with_extension`, which would cut a prefix such as

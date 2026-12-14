@@ -912,6 +912,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use duello::nbody::Radiation;
 
     /// `--molarity` stays as an alias, so old scripts scan at the same salt.
     #[test]
@@ -940,6 +941,61 @@ mod tests {
             };
             assert_eq!(ionic_strength, 0.03, "{flag}");
         }
+    }
+
+    fn nbody_args(extra: &[&str]) -> Result<nbody_cmd::NBodyArgs, clap::Error> {
+        let base = ["duello", "nbody", "--scan", "s.zip", "-n", "10"];
+        let args = base.iter().chain(["--protein-molarity", "0.001"].iter());
+        let Commands::Nbody(args) = Cli::try_parse_from(args.chain(extra))?.command.unwrap() else {
+            unreachable!()
+        };
+        Ok(args)
+    }
+
+    #[test]
+    fn nbody_is_xray_by_default() {
+        let args = nbody_args(&[]).unwrap();
+        assert_eq!(nbody_cmd::radiation(&args).unwrap(), Radiation::Xray);
+    }
+
+    #[test]
+    fn nbody_neutron_flags_give_the_radiation() {
+        let args = nbody_args(&["--radiation", "neutron", "--d2o", "1"]).unwrap();
+        let expected = Radiation::neutron(1.0, None).unwrap();
+        assert_eq!(nbody_cmd::radiation(&args).unwrap(), expected);
+        let args = nbody_args(&[
+            "--radiation",
+            "neutron",
+            "--d2o",
+            "0.4",
+            "--exchange",
+            "0.5",
+        ]);
+        let expected = Radiation::neutron(0.4, Some(0.5)).unwrap();
+        assert_eq!(nbody_cmd::radiation(&args.unwrap()).unwrap(), expected);
+    }
+
+    #[test]
+    fn nbody_neutron_without_d2o_is_a_usage_error() {
+        let error = nbody_args(&["--radiation", "neutron"]).err().unwrap();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn nbody_solvent_flags_without_neutrons_are_refused() {
+        for flags in [["--d2o", "1"], ["--exchange", "0.5"]] {
+            let args = nbody_args(&flags).unwrap();
+            assert!(nbody_cmd::radiation(&args).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn nbody_bad_fractions_are_refused() {
+        let args = nbody_args(&["--radiation", "neutron", "--d2o", "1.5"]).unwrap();
+        assert!(nbody_cmd::radiation(&args).is_err());
     }
 
     /// Unmaintained, so removed (gh #89).
