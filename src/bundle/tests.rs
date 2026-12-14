@@ -37,7 +37,7 @@ fn session() -> Session {
 /// holds what a saved run would.
 fn run_record() -> (RunRecord, Vec<u8>) {
     use crate::nbody::run_tests::{archive, run_to, spec, UNIT};
-    let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+    let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
     run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
     run.step(10).unwrap();
     (run.results(), run.trajectory_bytes().unwrap().into_owned())
@@ -578,7 +578,7 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
         .is_none());
     assert_eq!(
         entry_json(&zip, "manifest.json")["version"],
-        manifest::FORMAT_VERSION
+        manifest::WITHOUT_NEUTRONS
     );
 
     let v9 = with_version(&zip, 9);
@@ -614,7 +614,7 @@ fn a_version_10_session_opens_without_dynamics() {
     let zip = full().to_zip(&Extracts::default()).unwrap();
     assert_eq!(
         entry_json(&zip, "manifest.json")["version"],
-        manifest::FORMAT_VERSION
+        manifest::WITHOUT_NEUTRONS
     );
     let v10 = with_version(&zip, 10);
     let restored = Bundle::from_zip(&v10).unwrap();
@@ -638,15 +638,52 @@ fn the_diffusion_extract_has_the_documented_columns() {
     assert!(csv.contains("proposal clock"));
 }
 
-/// Format 13 adds the optional contact table to format 12's HalfTurn tables.
+fn version_of(bundle: &Bundle) -> serde_json::Value {
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    entry_json(&zip, "manifest.json")["version"].clone()
+}
+
+/// Only neutron runs need format 14; anything else stays readable by
+/// format-13 clients, such as duello-web pinned before it.
 #[test]
-fn new_archive_is_version_13() {
-    let bundle = Bundle {
+fn bundles_without_neutrons_stay_version_13() {
+    let scan_only = Bundle {
         scan: Some(archive()),
         ..Default::default()
     };
-    let zip = bundle.to_zip(&Extracts::default()).unwrap();
-    assert_eq!(entry_json(&zip, "manifest.json")["version"], 13);
+    assert_eq!(version_of(&scan_only), 13);
+    assert_eq!(version_of(&full()), 13);
+}
+
+/// Format 13 has no radiation, so an X-ray run must not write one.
+#[test]
+fn xray_runs_write_no_radiation() {
+    let zip = full().to_zip(&Extracts::default()).unwrap();
+    let run = entry_json(&zip, "manybody/run.json");
+    assert!(run["spec"].get("radiation").is_none(), "{}", run["spec"]);
+}
+
+// Invariant I7: a format-13 reader refuses a neutron run or setting rather
+// than show it as X-ray.
+#[test]
+fn neutron_runs_and_settings_need_version_14() {
+    use crate::nbody::run_tests::{archive, neutron_spec, run_to, NEUTRON_UNIT};
+    let scan = archive(true, &["X"]);
+    let mut run = NBodyRun::start_with_table(&scan, neutron_spec(0.3), NEUTRON_UNIT).unwrap();
+    run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
+    let with_run = Bundle {
+        session: session(),
+        run: Some(run.results()),
+        ..Default::default()
+    };
+    assert_eq!(version_of(&with_run), 14);
+    let mut setting = session();
+    setting.run = Some(neutron_spec(0.3));
+    let with_setting = Bundle {
+        session: setting,
+        ..Default::default()
+    };
+    assert_eq!(version_of(&with_setting), 14);
 }
 
 // Invariant D4: a format-11 homodimer archive, a legacy Exchange table with
@@ -747,4 +784,23 @@ fn twobody_extracts_carry_the_sessions_cosolute() {
     let pmf = entry_text(&on, "twobody/pmf.csv");
     assert_eq!(pmf, crate::report::pmf_csv(&points));
     assert_ne!(pmf, entry_text(&off, "twobody/pmf.csv"));
+}
+
+// Invariant I7: a neutron run is saved as one.
+#[test]
+fn a_neutron_run_round_trips() {
+    use crate::nbody::run_tests::{archive, neutron_spec, run_to, NEUTRON_UNIT};
+    let scan = archive(true, &["X"]);
+    let spec = neutron_spec(0.3);
+    let mut run = NBodyRun::start_with_table(&scan, spec.clone(), NEUTRON_UNIT).unwrap();
+    run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
+    run.step(10).unwrap();
+    let bundle = Bundle {
+        session: session(),
+        run: Some(run.results()),
+        ..Default::default()
+    };
+    let restored = round_trip(&bundle).run.unwrap();
+    assert_eq!(restored.spec.radiation, spec.radiation);
+    assert_eq!(Some(restored), bundle.run);
 }

@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use duello::bundle::Bundle;
 use duello::nbody::{
-    trajectory, MsaOverrides, NBodyRun, Progress, RunSpec, Stage, RESIDUE_FORM_FACTORS,
+    trajectory, MsaOverrides, NBodyRun, Progress, RunSpec, Stage,
 };
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -105,7 +105,7 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
         .with_context(|| format!("{} holds no scan", args.scan.display()))?;
     let spec = spec(args)?;
     let contact = spec.contact;
-    let mut run = NBodyRun::start(&archive, spec, RESIDUE_FORM_FACTORS)?;
+    let mut run = NBodyRun::start(&archive, spec)?;
     if args.dynamic.enabled() {
         let session = &bundle.session;
         return dynamic::run(

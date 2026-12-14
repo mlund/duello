@@ -15,7 +15,14 @@ const FORMAT: &str = "duello-session";
 /// tables read unchanged.
 ///
 /// Version 13: an optional cosolute contact-area table; older files have none.
-pub const FORMAT_VERSION: u32 = 13;
+///
+/// Version 14: a run records its radiation; older runs were X-ray. Written
+/// only for neutron runs, so an older duello refuses those rather than show
+/// them as X-ray, and still reads everything else.
+pub const FORMAT_VERSION: u32 = 14;
+
+/// What a session without neutron runs is written as.
+pub(super) const WITHOUT_NEUTRONS: u32 = 13;
 
 /// Oldest version still read. Version 9 also recorded a global spline cutoff,
 /// dropped on read: its stored tables were splined and shifted at that cutoff,
@@ -46,10 +53,15 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn new(parts: Vec<Part>, created: &Civil) -> Self {
+    /// The oldest version that holds it: 14 only with `neutrons`.
+    pub fn new(parts: Vec<Part>, created: &Civil, neutrons: bool) -> Self {
         Self {
             format: FORMAT.into(),
-            version: FORMAT_VERSION,
+            version: if neutrons {
+                FORMAT_VERSION
+            } else {
+                WITHOUT_NEUTRONS
+            },
             duello: crate::VERSION.into(),
             created: created.iso(),
             parts,

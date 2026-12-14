@@ -392,7 +392,7 @@ fn i8_a_table_for_unlike_bodies_is_a_bad_start() {
 fn equilibrated() -> crate::nbody::NBodyRun {
     use crate::nbody::run_tests::{run_to, spec, UNIT};
     use crate::nbody::{NBodyRun, Stage};
-    let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+    let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
     run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
     run
 }

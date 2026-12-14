@@ -80,10 +80,16 @@ impl RunRecord {
         let produced = stats.energy.frames > 0;
         let per_body = |x: f64| show(produced.then_some(x / n));
         let moves = &stats.moves;
-        [
+        let mut lines = vec![
             format!("bodies: {}", self.spec.n_bodies),
             format!("protein molarity: {}", self.spec.molarity),
             format!("centres only: {}", self.spec.centres_only),
+        ];
+        // Mass centres scatter as unit points, whatever the radiation.
+        if !self.spec.centres_only {
+            lines.extend(self.spec.radiation.describe());
+        }
+        lines.extend([
             format!("equilibrated: {}", self.equilibrated),
             format!("equilibration sweeps: {}", self.equilibration_sweeps),
             format!("frames: {}", stats.energy.frames),
@@ -106,10 +112,8 @@ impl RunRecord {
             // Var(U)/(N (kT)²): the excess heat capacity per molecule in k_B.
             format!("Cv_ex/(N kB): {}", per_body(stats.energy.variance)),
             self.sphere.describe(),
-        ]
-        .iter()
-        .map(|line| format!("# {line}\n"))
-        .collect()
+        ]);
+        lines.iter().map(|line| format!("# {line}\n")).collect()
     }
 
     /// (sweep, U/N) as CSV.
