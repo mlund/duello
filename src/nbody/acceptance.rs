@@ -71,7 +71,7 @@ fn structure_factor(
         q_max,
         // Point bodies cost no more than mass centres.
         super::scattering::CENTRE_VECTORS_PER_BIN,
-        UNIT,
+        super::scattering::BeadTable::xray(UNIT),
         Device::Cpu,
     ))
     .unwrap();

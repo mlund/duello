@@ -4,11 +4,12 @@
 //! Synchronous: callers advance it in small steps (e.g. one per UI frame),
 //! which keeps a browser responsive without async.
 
+use super::scattering::BeadTable;
 use super::trajectory::{TrajectoryHeader, TrajectoryWriter};
 use super::{
     box_length, Criteria, Device, EnergyStats, EnergySummary, Equilibration, Frame, HsyFluid,
-    MoveStats, MsaOverrides, PairCorrelation, PairEnergy, RdfAnalysis, RdfCurve, RunRecord,
-    Sampler, SamplerSpec, Scattering, ScatteringCurve, Status, StepTuner,
+    MoveStats, MsaOverrides, PairCorrelation, PairEnergy, Radiation, RdfAnalysis, RdfCurve,
+    RunRecord, Sampler, SamplerSpec, Scattering, ScatteringCurve, Status, StepTuner,
 };
 use crate::archive::{CgBody, ScanArchive};
 use anyhow::{ensure, Result};
@@ -105,6 +106,10 @@ pub struct RunSpec {
     /// Cosolute contact energy added to every pair; off by default.
     #[serde(default)]
     pub contact: crate::contact::CosoluteContact,
+    /// X-rays or neutrons; picks the form factors. Sessions saved before it
+    /// existed were X-ray, and X-ray runs still save without it.
+    #[serde(default, skip_serializing_if = "Radiation::is_xray")]
+    pub radiation: Radiation,
 }
 
 impl RunSpec {
@@ -133,6 +138,7 @@ impl RunSpec {
             centres_only: false,
             device: Device::Cpu,
             contact: Default::default(),
+            radiation: Radiation::Xray,
         }
     }
 
@@ -219,9 +225,35 @@ impl NBodyRun {
     /// Fails for hetero-dimer archives: every body is the archive's first.
     /// Blocks on scattering setup, so a browser wanting `Device::Gpu` must
     /// await `scattering` and call `start_with` instead.
-    pub fn start(archive: &ScanArchive, spec: RunSpec, formfactors_yaml: &str) -> Result<Self> {
-        let scattering = pollster::block_on(Self::scattering(archive, &spec, formfactors_yaml))?;
-        Self::start_with(archive, spec, scattering)
+    pub fn start(archive: &ScanArchive, spec: RunSpec) -> Result<Self> {
+        let table = spec.radiation.form_factors();
+        Self::start_with_table(archive, spec, table)
+    }
+
+    /// As `start`, with a caller's pripps form-factor file in place of the
+    /// built-in one. The file must be for `spec.radiation`; bead kinds map to
+    /// its entries as to the built-in table's.
+    ///
+    /// ```no_run
+    /// # use duello::nbody::{NBodyRun, Radiation, RunSpec};
+    /// # fn run(archive: &duello::archive::ScanArchive, yaml: &str) -> anyhow::Result<()> {
+    /// let mut spec = RunSpec::new(100, 0.001);
+    /// spec.radiation = Radiation::neutron(1.0, None)?;
+    /// let run = NBodyRun::start_with_table(archive, spec, yaml)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// As `start`; also if the file is for another radiation or lacks a bead
+    /// kind.
+    pub fn start_with_table(
+        archive: &ScanArchive,
+        spec: RunSpec,
+        formfactors_yaml: &str,
+    ) -> Result<Self> {
+        let scattering = Self::scattering_with_table(archive, &spec, formfactors_yaml);
+        Self::start_with(archive, spec, pollster::block_on(scattering)?)
     }
 
     /// The scattering `start_with` needs. Owns its inputs, so a browser can
@@ -229,20 +261,36 @@ impl NBodyRun {
     pub fn scattering(
         archive: &ScanArchive,
         spec: &RunSpec,
+    ) -> impl Future<Output = Result<Scattering>> + 'static {
+        Self::scattering_with_table(archive, spec, spec.radiation.form_factors())
+    }
+
+    /// As `scattering`, with a caller's form-factor file as for
+    /// `start_with_table`.
+    pub fn scattering_with_table(
+        archive: &ScanArchive,
+        spec: &RunSpec,
         formfactors_yaml: &str,
     ) -> impl Future<Output = Result<Scattering>> + 'static {
-        let checked = check_inputs(archive, spec);
-        let reference = archive.bodies[0].clone();
-        let yaml = with_missing_kinds(formfactors_yaml, &reference.kinds);
+        // Mass-centre runs need no beads, so skip copying and parsing them.
+        let prepared = check_inputs(archive, spec).and_then(|()| {
+            let beads = !spec.centres_only;
+            beads
+                .then(|| scattering_reference(archive, formfactors_yaml))
+                .transpose()
+        });
         let l = box_length(spec.n_bodies, spec.molarity);
         let spec = spec.clone();
         async move {
-            checked?;
-            if spec.centres_only {
+            let Some((reference, yaml)) = prepared? else {
                 return Scattering::mass_centres(spec.n_bodies, l, spec.q_max);
-            }
+            };
+            let table = BeadTable {
+                yaml: &yaml,
+                radiation: spec.radiation,
+            };
             let (n, q_max, per_bin) = (spec.n_bodies, spec.q_max, spec.vectors_per_bin);
-            Scattering::new(&reference, n, l, q_max, per_bin, &yaml, spec.device).await
+            Scattering::new(&reference, n, l, q_max, per_bin, table, spec.device).await
         }
     }
 
@@ -253,6 +301,7 @@ impl NBodyRun {
         scattering: Scattering,
     ) -> Result<Self> {
         check_inputs(archive, &spec)?;
+        check_radiation(&scattering, &spec)?;
         let table = archive.table_with(spec.contact)?.into_owned();
         archive.log_cosolute(spec.contact);
         let energy = Arc::new(PairEnergy::new(table)?);
@@ -664,7 +713,23 @@ fn check_inputs(archive: &ScanArchive, spec: &RunSpec) -> Result<()> {
         archive.settings.homo_dimer,
         "many-body runs need a scan of identical molecules"
     );
+    // Bead kinds are resolved with their masses; a short list would drop beads.
+    archive.bodies[0].check_consistency()?;
     validate(spec)
+}
+
+/// A scatterer built for other form factors would put the spec's radiation
+/// on a curve it doesn't describe.
+fn check_radiation(scattering: &Scattering, spec: &RunSpec) -> Result<()> {
+    let Some(radiation) = scattering.radiation() else {
+        return Ok(());
+    };
+    ensure!(
+        radiation == spec.radiation.to_pripps()?,
+        "scattering was set up for {radiation:?}, the run for {:?}",
+        spec.radiation
+    );
+    Ok(())
 }
 
 /// Checks that would otherwise surface late: a zero interval hangs `step`,
@@ -684,6 +749,7 @@ fn validate(spec: &RunSpec) -> Result<()> {
         spec.vectors_per_bin > 0,
         "vectors per q-bin must be positive"
     );
+    spec.radiation.to_pripps()?;
     check_msa(&spec.msa)
 }
 
@@ -747,27 +813,13 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// Residue form-factor files lack the terminal charge beads (N, O) and
-/// disulfide cysteines (CYX). N and O mark small charged groups next to
-/// their residue's bead, so they scatter nothing here; CYX scatters as CYS.
-/// Added only when absent, so a file that defines them wins.
-pub(super) fn with_missing_kinds(yaml: &str, kinds: &[String]) -> String {
-    let defined = |kind: &str| {
-        yaml.lines()
-            .any(|line| line.starts_with(&format!("{kind}:")))
-    };
-    let supplements = [
-        ("N", "{ formfactor: !Constant 0.0 }"),
-        ("O", "{ formfactor: !Constant 0.0 }"),
-        ("CYX", "{ formfactor: !Alias CYS }"),
-    ];
-    let mut yaml = yaml.to_string();
-    for (kind, spec) in supplements {
-        if kinds.iter().any(|k| k == kind) && !defined(kind) {
-            yaml += &format!("\n{kind}: {spec}\n");
-        }
-    }
-    yaml
+/// The archive's first body, which every body copies, with its kinds
+/// renamed to the table's and the table completed for them.
+pub(super) fn scattering_reference(archive: &ScanArchive, yaml: &str) -> Result<(CgBody, String)> {
+    let mut reference = archive.bodies[0].clone();
+    let (yaml, kinds) = super::bead_kinds::resolve(yaml, &reference.kinds, &reference.masses)?;
+    reference.kinds = kinds;
+    Ok((reference, yaml))
 }
 
 #[cfg(test)]
@@ -843,7 +895,7 @@ pub(crate) mod tests {
             record_trajectory: false,
             ..spec()
         };
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let progress = run.step(10).unwrap();
         assert!(progress.frames >= 4, "{progress:?}");
@@ -883,13 +935,13 @@ pub(crate) mod tests {
 
     #[test]
     fn hetero_dimer_archives_are_rejected() {
-        assert!(NBodyRun::start(&archive(false, &["X"]), spec(), UNIT).is_err());
+        assert!(NBodyRun::start_with_table(&archive(false, &["X"]), spec(), UNIT).is_err());
     }
 
     /// Equilibration feeds only the energy check: no curve and no frames.
     #[test]
     fn equilibration_produces_no_curve_or_frames() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         let progress = run.step(10).unwrap();
         assert_eq!(progress.stage, Stage::Equilibrating);
         assert_eq!(run.curve().frames, 0);
@@ -901,7 +953,7 @@ pub(crate) mod tests {
     /// trajectory, and move statistics start afresh.
     #[test]
     fn production_frames_reach_curve_and_trajectory() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let progress = run.step(10).unwrap();
         assert_eq!(progress.stage, Stage::Production { equilibrated: true });
@@ -931,8 +983,9 @@ pub(crate) mod tests {
     #[test]
     fn starting_with_prebuilt_scattering_matches_start() {
         let archive = archive(true, &["X"]);
-        let mut direct = NBodyRun::start(&archive, spec(), UNIT).unwrap();
-        let scattering = pollster::block_on(NBodyRun::scattering(&archive, &spec(), UNIT));
+        let mut direct = NBodyRun::start_with_table(&archive, spec(), UNIT).unwrap();
+        let scattering =
+            pollster::block_on(NBodyRun::scattering_with_table(&archive, &spec(), UNIT));
         let mut prebuilt = NBodyRun::start_with(&archive, spec(), scattering.unwrap()).unwrap();
         for run in [&mut direct, &mut prebuilt] {
             run_to(run, |s| matches!(s, Stage::Production { .. }));
@@ -946,7 +999,7 @@ pub(crate) mod tests {
     /// outstanding, and a stopped run still reports where it is.
     #[test]
     fn cpu_runs_have_nothing_left_to_settle() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         assert!(!run.settle().unwrap());
@@ -965,13 +1018,14 @@ pub(crate) mod tests {
         let archive = archive(true, &["X", "X", "X"]);
         let mut gpu_spec = spec();
         gpu_spec.device = Device::Gpu;
-        let scattering = pollster::block_on(NBodyRun::scattering(&archive, &gpu_spec, UNIT));
+        let scattering =
+            pollster::block_on(NBodyRun::scattering_with_table(&archive, &gpu_spec, UNIT));
         let scattering = match scattering {
             Ok(scattering) => scattering,
             Err(e) => return eprintln!("skipping: no GPU scattering ({e})"),
         };
         let mut gpu = NBodyRun::start_with(&archive, gpu_spec, scattering).unwrap();
-        let mut cpu = NBodyRun::start(&archive, spec(), UNIT).unwrap();
+        let mut cpu = NBodyRun::start_with_table(&archive, spec(), UNIT).unwrap();
         for run in [&mut cpu, &mut gpu] {
             run_to(run, |s| matches!(s, Stage::Production { .. }));
             run.step(100).unwrap();
@@ -989,7 +1043,8 @@ pub(crate) mod tests {
     /// asked for; its energy trace gains a point only per completed check.
     #[test]
     fn equilibration_traces_energy_at_each_check() {
-        let mut run = NBodyRun::start(&archive_with(true, &["X"], -0.5), spec(), UNIT).unwrap();
+        let mut run =
+            NBodyRun::start_with_table(&archive_with(true, &["X"], -0.5), spec(), UNIT).unwrap();
         let first = run.step(1).unwrap();
         assert_eq!((first.stage, first.sweep), (Stage::Equilibrating, 1));
         assert!(run.energy_trace().is_empty());
@@ -1004,7 +1059,8 @@ pub(crate) mod tests {
     /// its scale, then extends it with every batch of frames.
     #[test]
     fn production_restarts_and_extends_the_energy_trace() {
-        let mut run = NBodyRun::start(&archive_with(true, &["X"], -0.5), spec(), UNIT).unwrap();
+        let mut run =
+            NBodyRun::start_with_table(&archive_with(true, &["X"], -0.5), spec(), UNIT).unwrap();
         let started = run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         assert!(run.energy_trace().is_empty());
         let progress = run.step(20).unwrap();
@@ -1021,8 +1077,8 @@ pub(crate) mod tests {
     #[test]
     fn small_steps_end_where_one_large_step_does() {
         let scan = archive_with(true, &["X"], -0.5);
-        let mut whole = NBodyRun::start(&scan, spec(), UNIT).unwrap();
-        let mut pieces = NBodyRun::start(&scan, spec(), UNIT).unwrap();
+        let mut whole = NBodyRun::start_with_table(&scan, spec(), UNIT).unwrap();
+        let mut pieces = NBodyRun::start_with_table(&scan, spec(), UNIT).unwrap();
         // Past the 200-sweep cap, so production has started and framed.
         let once = whole.step(230).unwrap();
         let mut split = [3, 7, 13, 1, 26].iter().cycle();
@@ -1044,7 +1100,7 @@ pub(crate) mod tests {
     fn production_steps_take_the_sweeps_asked_for() {
         let mut spec = spec();
         spec.sweeps_per_frame = 50;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         let start = run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let first = run.step(1).unwrap();
         assert_eq!((first.sweep - start.sweep, first.frames), (1, start.frames));
@@ -1060,7 +1116,7 @@ pub(crate) mod tests {
         let mut spec = spec();
         spec.copies = 4;
         spec.sweeps_per_frame = 40;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         let start = run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let frames: Vec<usize> = (0..8).map(|_| run.step(10).unwrap().frames).collect();
         let expected: Vec<usize> = (1..=8).map(|k| start.frames + k).collect();
@@ -1076,7 +1132,7 @@ pub(crate) mod tests {
     /// the early frames were still relaxing, and production carries on.
     #[test]
     fn reset_statistics_restarts_production_samples() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         assert!(run.reset_statistics().is_err(), "nothing to reset yet");
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let before = run.step(20).unwrap();
@@ -1104,7 +1160,7 @@ pub(crate) mod tests {
     /// so g(r) is zero below it; like the curve it holds production only.
     #[test]
     fn pair_correlation_follows_production() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run.step(10).unwrap();
         assert_eq!(run.pair_correlation(), RdfCurve::default());
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
@@ -1124,7 +1180,7 @@ pub(crate) mod tests {
     fn frames_give_each_copy_its_configuration() {
         let mut spec = spec();
         spec.copies = 3;
-        let run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         let frames = run.frames();
         let copies: Vec<usize> = frames.iter().map(|f| f.copy).collect();
         assert_eq!(copies, [0, 1, 2]);
@@ -1136,7 +1192,7 @@ pub(crate) mod tests {
     /// Every move is accepted on a zero table, so frames show the motion.
     #[test]
     fn frames_follow_the_simulation() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         let before = run.frames();
         run.step(10).unwrap();
         let after = run.frames();
@@ -1149,7 +1205,7 @@ pub(crate) mod tests {
     #[test]
     fn reference_is_the_scanned_body() {
         let scan = archive(true, &["X", "CYS"]);
-        let run = NBodyRun::start(&scan, spec(), UNIT).unwrap();
+        let run = NBodyRun::start_with_table(&scan, spec(), UNIT).unwrap();
         assert_eq!(run.reference().kinds, ["X", "CYS"]);
         assert_eq!(
             run.reference().positions,
@@ -1163,7 +1219,7 @@ pub(crate) mod tests {
         let mut spec = spec();
         spec.criteria.max_drift = -1.0; // unattainable once energies fluctuate
         let attractive = archive_with(true, &["X"], -2.0);
-        let mut run = NBodyRun::start(&attractive, spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&attractive, spec, UNIT).unwrap();
         let progress = run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         assert_eq!(
             progress.stage,
@@ -1181,7 +1237,7 @@ pub(crate) mod tests {
     /// row per q.
     #[test]
     fn report_csv_has_stats_then_the_curve() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         let csv = run.report_csv();
@@ -1200,14 +1256,14 @@ pub(crate) mod tests {
     /// L/2 = 10 Å (20 Å box) and π.
     #[test]
     fn tuning_takes_ideal_fluid_steps_to_their_bounds() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         assert_eq!(run.stats().steps, (10.0, std::f64::consts::PI));
     }
 
     #[test]
     fn tuned_steps_stay_frozen_and_are_reported() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let frozen = run.stats().steps;
         for _ in 0..20 {
@@ -1243,7 +1299,7 @@ pub(crate) mod tests {
         spec.criteria.min_sweeps = 300;
         spec.criteria.max_sweeps = 3000;
         let half_box = box_length(spec.n_bodies, spec.molarity) / 2.0;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         for _ in 0..300 {
             run.step(10).unwrap();
@@ -1274,7 +1330,7 @@ pub(crate) mod tests {
         let mut spec = spec();
         spec.criteria.min_sweeps = 10;
         spec.criteria.max_sweeps = 20;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         for _ in 0..3 {
             run.step(10).unwrap();
         }
@@ -1287,7 +1343,7 @@ pub(crate) mod tests {
         let mut spec = spec();
         spec.translation = 500.0;
         spec.tune_steps = false;
-        let run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         assert_eq!(run.stats().steps.0, 10.0);
     }
 
@@ -1297,7 +1353,7 @@ pub(crate) mod tests {
         spec.tune_steps = false;
         spec.translation = 2.0;
         spec.rotation = 0.1;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         assert_eq!(run.stats().steps, (2.0, 0.1));
     }
@@ -1306,18 +1362,21 @@ pub(crate) mod tests {
     fn centres_only_runs_skip_bead_scattering() {
         let mut spec = spec();
         spec.centres_only = true;
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         let curve = run.curve();
         assert!(!curve.s_com.is_empty());
         assert!(curve.s_eff.is_empty() && curve.intensity.is_empty());
-        assert!(run.report_csv().contains("# centres only: true\n"));
+        let csv = run.report_csv();
+        assert!(csv.contains("# centres only: true\n"));
+        // Mass centres are unit points; no radiation applies.
+        assert!(!csv.contains("# radiation"), "{csv}");
     }
 
     #[test]
     fn curve_carries_the_charged_sphere_reference() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         let curve = run.curve();
@@ -1342,7 +1401,7 @@ pub(crate) mod tests {
             wide.msa.diameter = Some(bad);
             screened.msa.debye_length = Some(bad);
             for spec in [wide, screened] {
-                assert!(NBodyRun::start(&archive(true, &["X"]), spec, UNIT).is_err());
+                assert!(NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).is_err());
             }
         }
     }
@@ -1350,7 +1409,7 @@ pub(crate) mod tests {
     /// Only the theory changes: the simulation and its frames carry on.
     #[test]
     fn msa_parameters_can_change_mid_run() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         let frames = run.curve().frames;
@@ -1390,7 +1449,7 @@ pub(crate) mod tests {
             diameter: Some(5.0),
             debye_length: Some(3.0),
         };
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         run.step(10).unwrap();
         // φ = 1.25e-3 Å⁻³ × π 5³/6 = 0.082: hard-sphere S(0) ≈ 0.53, well below 1.
@@ -1406,7 +1465,7 @@ pub(crate) mod tests {
     fn recording_stops_at_its_cap_while_the_curve_continues() {
         let mut spec = spec();
         spec.max_trajectory_bytes = 3000; // header plus a few frames
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec, UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let progress = (0..20).map(|_| run.step(10).unwrap()).last().unwrap();
         assert!(!progress.recording);
@@ -1418,7 +1477,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stopping_keeps_results_and_ends_stepping() {
-        let mut run = NBodyRun::start(&archive(true, &["X"]), spec(), UNIT).unwrap();
+        let mut run = NBodyRun::start_with_table(&archive(true, &["X"]), spec(), UNIT).unwrap();
         run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
         let before = run.step(10).unwrap();
         run.stop();
@@ -1434,20 +1493,152 @@ pub(crate) mod tests {
     fn zero_sweep_intervals_are_rejected() {
         let mut spec = spec();
         spec.sweeps_per_frame = 0;
-        assert!(NBodyRun::start(&archive(true, &["X"]), spec, UNIT).is_err());
+        assert!(NBodyRun::start_with_table(&archive(true, &["X"]), spec, UNIT).is_err());
     }
 
-    /// Kinds already defined, however the key is written, are not added again.
-    #[test]
-    fn defined_kinds_are_not_supplied_twice() {
-        let yaml = format!("{UNIT}\"N\": {{ formfactor: !Constant 2.0 }}\n");
-        assert!(NBodyRun::start(&archive(true, &["N", "X"]), spec(), &yaml).is_ok());
-    }
-
-    /// Terminal beads (N, O) and disulfide cysteines (CYX) lack residue form
-    /// factors; the run supplies them rather than failing.
+    /// Terminal beads (N, O) and disulfide cysteines (CYX) aren't in residue
+    /// tables; the run maps them (see `bead_kinds`) rather than failing.
     #[test]
     fn beads_without_form_factors_are_supplied() {
-        assert!(NBodyRun::start(&archive(true, &["N", "CYX", "O"]), spec(), UNIT).is_ok());
+        assert!(
+            NBodyRun::start_with_table(&archive(true, &["N", "CYX", "O"]), spec(), UNIT).is_ok()
+        );
+    }
+
+    /// One bead of scattering length 10 fm displacing 100 Å³ of solvent.
+    pub(crate) const NEUTRON_UNIT: &str = "radiation: neutron\n\
+        X: { formfactor: !Constant 10.0, excluded_solvent: !Constant 100.0 }\n";
+
+    pub(crate) fn neutron_spec(d2o: f64) -> RunSpec {
+        RunSpec {
+            radiation: Radiation::neutron(d2o, Some(0.0)).unwrap(),
+            ..spec()
+        }
+    }
+
+    /// P of a `NEUTRON_UNIT` bead in H₂O: (b − ρ·V)², with
+    /// ρ = (b_O + 2 b_H) / V_water from Sears 1992 lengths and 29.9 Å³.
+    fn neutron_unit_in_h2o() -> f64 {
+        let rho_h2o = (5.803 + 2.0 * -3.739) / 29.9;
+        (10.0 - rho_h2o * 100.0_f64).powi(2)
+    }
+
+    /// The form factor once `run` has production frames.
+    fn production_form_factor(mut run: NBodyRun) -> Vec<f64> {
+        run_to(&mut run, |s| matches!(s, Stage::Production { .. }));
+        run.step(10).unwrap();
+        let form_factor = run.curve().form_factor;
+        assert!(!form_factor.is_empty());
+        form_factor
+    }
+
+    fn assert_all_near(values: &[f64], expected: f64) {
+        for v in values {
+            approx::assert_relative_eq!(*v, expected, max_relative = 1e-9);
+        }
+    }
+
+    // Invariant I1: I and P come from the one neutron scatterer, so a
+    // single-bead body has P = (b − ρ·V)² at every q.
+    #[test]
+    fn neutron_run_curve_uses_neutron_form_factor() {
+        let scan = archive(true, &["X"]);
+        let run = NBodyRun::start_with_table(&scan, neutron_spec(0.0), NEUTRON_UNIT).unwrap();
+        assert_all_near(&production_form_factor(run), neutron_unit_in_h2o());
+    }
+
+    // Invariant I5: CYX and titration variants scatter as their residue,
+    // excluded solvent included.
+    #[test]
+    fn variants_keep_excluded_solvent_under_neutrons() {
+        let table = NEUTRON_UNIT.replace("X:", "CYS:");
+        for kind in ["CYX", "CYS2"] {
+            let scan = archive(true, &[kind]);
+            let run = NBodyRun::start_with_table(&scan, neutron_spec(0.0), &table).unwrap();
+            assert_all_near(&production_form_factor(run), neutron_unit_in_h2o());
+        }
+    }
+
+    /// The built-in tables load through `start`, and neutrons in D₂O give
+    /// another P(q) than X-rays.
+    #[test]
+    fn built_in_tables_give_distinct_xray_and_neutron_curves() {
+        let scan = archive(true, &["ALA"]);
+        let xray = production_form_factor(NBodyRun::start(&scan, spec()).unwrap());
+        let neutron = production_form_factor(NBodyRun::start(&scan, neutron_spec(1.0)).unwrap());
+        assert_eq!(xray.len(), neutron.len());
+        for (x, n) in xray.iter().zip(&neutron) {
+            assert!(x.is_finite() && *x > 0.0 && n.is_finite() && *n > 0.0);
+            assert!((x - n).abs() > 1e-3 * x, "x-ray {x}, neutron {n}");
+        }
+    }
+
+    // Invariant I7: the CSV says which radiation its curve is for.
+    #[test]
+    fn report_csv_names_the_radiation() {
+        let scan = archive(true, &["X"]);
+        let xray = NBodyRun::start_with_table(&scan, spec(), UNIT).unwrap();
+        assert!(xray.report_csv().contains("# radiation: xray\n"));
+        let neutron = NBodyRun::start_with_table(&scan, neutron_spec(0.3), NEUTRON_UNIT).unwrap();
+        let csv = neutron.report_csv();
+        let expected = "# radiation: neutron\n# D2O fraction: 0.3\n# exchange: 0\n";
+        assert!(csv.contains(expected), "{csv}");
+    }
+
+    // Invariant I5: charge sites with the mass of their group (trp-cage: N1
+    // 14.01, O1 32.00) scatter nothing rather than fail the run.
+    #[test]
+    fn charge_site_variants_with_mass_scatter_nothing() {
+        let table = format!("{UNIT}LEU: {{ formfactor: !Constant 1.0 }}\n");
+        let mut scan = archive(true, &["N1", "LEU", "O1"]);
+        scan.bodies[0].masses = vec![14.01, 113.16, 32.0];
+        let form_factor = production_form_factor(start_with_table(&scan, &table));
+        // Only LEU scatters: P = 1² at every q.
+        assert_all_near(&form_factor, 1.0);
+    }
+
+    fn start_with_table(scan: &ScanArchive, table: &str) -> NBodyRun {
+        NBodyRun::start_with_table(scan, spec(), table).unwrap()
+    }
+
+    // Bead kinds are resolved with their masses; a short list must not
+    // silently drop beads.
+    #[test]
+    fn start_refuses_a_body_with_mismatched_bead_data() {
+        let mut scan = archive(true, &["X", "X"]);
+        scan.bodies[0].masses = vec![1.0];
+        assert!(NBodyRun::start_with_table(&scan, spec(), UNIT).is_err());
+    }
+
+    // Invariant I1: a scatterer built for one radiation can't be run, and
+    // recorded, as another.
+    #[test]
+    fn start_with_refuses_scattering_of_other_radiation() {
+        let scan = archive(true, &["X"]);
+        let xray = NBodyRun::scattering_with_table(&scan, &spec(), UNIT);
+        let mixed =
+            NBodyRun::start_with(&scan, neutron_spec(1.0), pollster::block_on(xray).unwrap());
+        assert!(mixed.is_err());
+    }
+
+    // Invariant I2: a table for the other radiation is refused at start.
+    #[test]
+    fn mismatched_table_and_radiation_is_an_error() {
+        let scan = archive(true, &["X"]);
+        assert!(NBodyRun::start_with_table(&scan, neutron_spec(1.0), UNIT).is_err());
+        assert!(NBodyRun::start_with_table(&scan, spec(), NEUTRON_UNIT).is_err());
+    }
+
+    // Invariant I3: bad fractions fail before any scattering setup.
+    #[test]
+    fn neutron_fractions_are_checked_at_start() {
+        let spec = RunSpec {
+            radiation: Radiation::Neutron {
+                d2o: 1.5,
+                exchange: 0.9,
+            },
+            ..spec()
+        };
+        assert!(NBodyRun::start_with_table(&archive(true, &["X"]), spec, NEUTRON_UNIT).is_err());
     }
 }

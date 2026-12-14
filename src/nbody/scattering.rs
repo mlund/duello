@@ -1,7 +1,7 @@
 //! Scattering intensity from many-body frames, via pripps' box scatterer.
 
 use super::pending::{self, PendingFrames};
-use super::Frame;
+use super::{Frame, Radiation};
 use crate::archive::CgBody;
 use crate::Vector3;
 use anyhow::{ensure, Result};
@@ -105,8 +105,27 @@ struct Terms<'a> {
 
 struct Beads {
     reference: CgBody,
+    /// What the form factors are for, so a run can check it matches its spec.
+    radiation: pripps::Radiation,
     /// Shared with in-flight sums, which outlive the `observe` call.
     scatterer: Arc<pripps::BoxScatterer>,
+}
+
+/// A pripps form-factor file with the radiation it is for, kept together as
+/// pripps refuses a file of the other radiation.
+#[derive(Clone, Copy, Debug)]
+pub struct BeadTable<'a> {
+    pub yaml: &'a str,
+    pub radiation: Radiation,
+}
+
+impl<'a> BeadTable<'a> {
+    pub fn xray(yaml: &'a str) -> Self {
+        Self {
+            yaml,
+            radiation: Radiation::Xray,
+        }
+    }
 }
 
 const CENTRE_KIND: &str = "COM";
@@ -119,29 +138,42 @@ impl Scattering {
     /// the form factors' range (0.75 Å⁻¹ for pripps' residue form factors).
     /// Bead sums cost per vector, so `vectors_per_bin` caps them per |q| bin.
     /// Async as GPU setup is.
+    ///
+    /// # Errors
+    /// If the table is for another radiation, lacks a bead kind of
+    /// `reference`, or a neutron fraction is outside [0, 1].
     pub async fn new(
         reference: &CgBody,
         n_bodies: usize,
         box_length: f64,
         q_max: f64,
         vectors_per_bin: usize,
-        formfactors_yaml: &str,
+        table: BeadTable<'_>,
         device: Device,
     ) -> Result<Self> {
         let mut scattering = Self::mass_centres(n_bodies, box_length, q_max)?;
         let grid = pripps::QGrid::lattice([box_length; 3], q_max, vectors_per_bin)?;
-        let kinds = &reference.kinds;
+        let radiation = table.radiation.to_pripps()?;
+        let (yaml, kinds) = (table.yaml, &reference.kinds);
         let scatterer = match device {
-            Device::Cpu => pripps::BoxScatterer::new_cpu(formfactors_yaml, kinds, n_bodies, grid)?,
+            Device::Cpu => {
+                pripps::BoxScatterer::new_cpu_with(yaml, radiation, kinds, n_bodies, grid)?
+            }
             Device::Gpu => {
-                pripps::BoxScatterer::new_gpu(formfactors_yaml, kinds, n_bodies, grid).await?
+                pripps::BoxScatterer::new_gpu_with(yaml, radiation, kinds, n_bodies, grid).await?
             }
         };
         scattering.beads = Some(Beads {
             reference: reference.clone(),
+            radiation,
             scatterer: Arc::new(scatterer),
         });
         Ok(scattering)
+    }
+
+    /// The bead form factors' radiation; `None` for mass centres only.
+    pub(crate) fn radiation(&self) -> Option<pripps::Radiation> {
+        self.beads.as_ref().map(|beads| beads.radiation)
     }
 
     /// Mass-centre S(q) only: about a bead count cheaper per frame.
@@ -445,7 +477,7 @@ mod tests {
             l,
             q_max,
             usize::MAX,
-            UNIT,
+            BeadTable::xray(UNIT),
             Device::Cpu,
         ))
         .unwrap()
@@ -626,7 +658,7 @@ mod tests {
             40.0,
             0.3,
             16,
-            UNIT,
+            BeadTable::xray(UNIT),
             Device::Cpu,
         ));
         let error = result.err().unwrap();

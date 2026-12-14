@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod acceptance;
+mod bead_kinds;
 #[cfg(test)]
 pub(crate) mod bench;
 mod energy;
@@ -10,6 +11,7 @@ mod equilibration;
 mod hsy;
 mod pair_cache;
 mod pending;
+mod radiation;
 mod rdf;
 mod rdf_analysis;
 mod record;
@@ -26,7 +28,8 @@ pub use energy::{PairEnergy, PairValue};
 pub use energy_stats::{EnergyStats, EnergySummary};
 pub use equilibration::{Criteria, Equilibration, Status};
 pub use hsy::{HsyFluid, MsaOverrides};
-pub use pripps::RESIDUE_FORM_FACTORS;
+pub use pripps::{NEUTRON_RESIDUE_FORM_FACTORS, RESIDUE_FORM_FACTORS};
+pub use radiation::Radiation;
 pub use rdf::{PairCorrelation, RdfCurve};
 pub use rdf_analysis::{Along, Fit, RdfAnalysis, G22};
 pub use record::RunRecord;
@@ -34,7 +37,7 @@ pub use record::RunRecord;
 pub(crate) use run::tests as run_tests;
 pub use run::{MsaReference, NBodyRun, Progress, RunSpec, RunStats, Stage};
 pub use sampler::{Frame, MoveCounter, MoveStats, Sampler, SamplerSpec};
-pub use scattering::{Device, Scattering, ScatteringCurve};
+pub use scattering::{BeadTable, Device, Scattering, ScatteringCurve};
 pub use step_tuner::StepTuner;
 
 use crate::{UnitQuaternion, Vector3};

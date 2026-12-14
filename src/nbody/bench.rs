@@ -4,6 +4,7 @@
 //! `DUELLO_BENCH_ARCHIVE=lysozyme.duello.zip cargo test --release -p duello \
 //!   --lib bench -- --ignored --nocapture`
 
+use super::scattering::BeadTable;
 use super::{box_length, Device, Frame, PairEnergy, Pose, Sampler, SamplerSpec, Scattering};
 use crate::archive::ScanArchive;
 use crate::{UnitQuaternion, Vector3};
@@ -114,7 +115,7 @@ fn run_speed(archive: &ScanArchive, n: usize, molarity: f64) {
     spec.centres_only = true;
     let check = spec.sweeps_per_check;
     let formfactors = super::RESIDUE_FORM_FACTORS;
-    let Ok(mut run) = super::NBodyRun::start(archive, spec, formfactors) else {
+    let Ok(mut run) = super::NBodyRun::start_with_table(archive, spec, formfactors) else {
         println!("run N={n}: could not start");
         return;
     };
@@ -145,7 +146,15 @@ fn scattering_cost(archive: &ScanArchive, n: usize, molarity: f64) {
         poses,
     };
     for device in [Device::Cpu, Device::Gpu] {
-        let made = pollster::block_on(Scattering::new(&reference, n, l, 0.5, 16, yaml, device));
+        let made = pollster::block_on(Scattering::new(
+            &reference,
+            n,
+            l,
+            0.5,
+            16,
+            BeadTable::xray(yaml),
+            device,
+        ));
         let Ok(mut scattering) = made else {
             println!(
                 "scattering {device:?}: unavailable ({})",
@@ -364,7 +373,7 @@ fn lysozyme_run() {
     };
     let n = 200;
     let spec = super::RunSpec::new(n, 0.005);
-    let mut run = super::NBodyRun::start(&archive, spec, super::RESIDUE_FORM_FACTORS).unwrap();
+    let mut run = super::NBodyRun::start(&archive, spec).unwrap();
     let start = Instant::now();
     let mut production_at = None;
     while start.elapsed().as_secs() < 60 {
@@ -541,11 +550,9 @@ fn mc_frames(archive: &ScanArchive, n: usize, l: f64, count: usize) -> Vec<Frame
 }
 
 /// The archive's first body and form factors for all its kinds, as runs
-/// use them (kinds the residue file lacks scatter nothing).
+/// use them.
 fn scatterable(archive: &ScanArchive) -> (crate::archive::CgBody, String) {
-    let reference = archive.bodies[0].clone();
-    let yaml = super::run::with_missing_kinds(super::RESIDUE_FORM_FACTORS, &reference.kinds);
-    (reference, yaml)
+    super::run::scattering_reference(archive, super::RESIDUE_FORM_FACTORS).unwrap()
 }
 
 fn bead_positions(reference: &crate::archive::CgBody, frame: &Frame) -> Vec<[f64; 3]> {
