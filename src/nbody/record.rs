@@ -1,6 +1,7 @@
 //! A many-body run's inputs and results, detached from the running engine so
 //! they can be saved, reloaded and shown without a scan or GPU.
 
+use super::radiation;
 use super::{HsyFluid, Progress, RdfAnalysis, RdfCurve, RunSpec, RunStats, ScatteringCurve, Stage};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -87,7 +88,7 @@ impl RunRecord {
         ];
         // Mass centres scatter as unit points, whatever the radiation.
         if !self.spec.centres_only {
-            lines.extend(self.spec.radiation.describe());
+            lines.extend(radiation::describe(self.spec.radiation));
         }
         lines.extend([
             format!("equilibrated: {}", self.equilibrated),

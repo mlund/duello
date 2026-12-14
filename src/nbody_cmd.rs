@@ -172,7 +172,7 @@ pub(crate) fn radiation(args: &NBodyArgs) -> Result<Radiation> {
     match args.radiation {
         RadiationArg::Neutron => {
             let d2o = args.d2o.context("--radiation neutron needs --d2o")?;
-            Radiation::neutron(d2o, args.exchange)
+            Ok(Radiation::neutron(d2o, args.exchange)?)
         }
         RadiationArg::Xray => {
             ensure!(

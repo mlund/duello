@@ -131,7 +131,7 @@ impl BundleRef<'_> {
 
     /// A neutron run, or neutron settings for the next one.
     fn has_neutrons(&self) -> bool {
-        let neutron = |spec: &crate::nbody::RunSpec| !spec.radiation.is_xray();
+        let neutron = |spec: &crate::nbody::RunSpec| !crate::nbody::is_xray(&spec.radiation);
         self.run.is_some_and(|run| neutron(&run.spec))
             || self.session.run.as_ref().is_some_and(neutron)
     }
