@@ -285,8 +285,12 @@ duello scan \
 duello nbody --scan lys.duello.zip --bodies 200 --protein-molarity 0.001
 ```
 
-Scattering needs a form factor for every bead kind; these exist for amino-acid residues, so start
-from PDB/CIF input (or an XYZ with residue beads). Salt, temperature and the force field come from
+Scattering needs a form factor for every bead kind; these exist for amino-acid residues and heme
+(HEM, HEP), so start from PDB/CIF input (or an XYZ with residue beads). Titration variants scatter as
+their residue (ASP1 as ASP, CYX as CYS, HIE or HIF as HIS). Charge sites (N, O, numbered or not)
+and massless virtual sites scatter nothing, as their atoms are in the residue's form factor. For SANS,
+`--radiation neutron --d2o x_D` uses neutron scattering lengths with each bead's excluded solvent at
+the H₂O/D₂O scattering-length density, for both _I_ and _P_. Salt, temperature and the force field come from
 the scan; the box follows from `--bodies` and
 `--protein-molarity`. Each copy equilibrates (tuning its move steps) and then runs `--sweeps`
 production sweeps. The copies are independent runs, which the error columns compare.
@@ -302,6 +306,9 @@ production sweeps. The copies are independent runs, which the error columns comp
 | `--qmax`               | 0.5            | Largest _q_ (Å⁻¹)                                           |
 | `--vectors-per-bin`    | 16             | Lattice _q_-vectors per \|_q_\| bin; more give smoother _I(q)_ at more cost |
 | `--centres-only`       | --             | Mass-centre _S(q)_ only, far cheaper per frame              |
+| `--radiation`          | xray           | `xray` or `neutron` (SANS) form factors for _I_ and _P_      |
+| `--d2o`                | (neutron: required) | D₂O fraction of the solvent, _x_D_ in [0, 1]           |
+| `--exchange`           | 0.9            | Fraction _φ_ of labile H exchanging with the solvent (neutrons) |
 | `--translation`, `--rotation` | 3 Å, 0.2 rad | Starting move steps                                   |
 | `--fixed-steps`        | --             | Keep the move steps instead of tuning them                  |
 | `--msa-diameter`, `--msa-debye-length` | from the scan | Charged-sphere (MSA) reference for `S_HSY`     |
