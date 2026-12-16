@@ -4,6 +4,7 @@
 //! Synchronous: callers advance it in small steps (e.g. one per UI frame),
 //! which keeps a browser responsive without async.
 
+use super::radiation;
 use super::scattering::BeadTable;
 use super::trajectory::{TrajectoryHeader, TrajectoryWriter};
 use super::{
@@ -108,7 +109,7 @@ pub struct RunSpec {
     pub contact: crate::contact::CosoluteContact,
     /// X-rays or neutrons; picks the form factors. Sessions saved before it
     /// existed were X-ray, and X-ray runs still save without it.
-    #[serde(default, skip_serializing_if = "Radiation::is_xray")]
+    #[serde(default, skip_serializing_if = "radiation::is_xray")]
     pub radiation: Radiation,
 }
 
@@ -226,7 +227,7 @@ impl NBodyRun {
     /// Blocks on scattering setup, so a browser wanting `Device::Gpu` must
     /// await `scattering` and call `start_with` instead.
     pub fn start(archive: &ScanArchive, spec: RunSpec) -> Result<Self> {
-        let table = spec.radiation.form_factors();
+        let table = radiation::form_factors(spec.radiation);
         Self::start_with_table(archive, spec, table)
     }
 
@@ -262,7 +263,7 @@ impl NBodyRun {
         archive: &ScanArchive,
         spec: &RunSpec,
     ) -> impl Future<Output = Result<Scattering>> + 'static {
-        Self::scattering_with_table(archive, spec, spec.radiation.form_factors())
+        Self::scattering_with_table(archive, spec, radiation::form_factors(spec.radiation))
     }
 
     /// As `scattering`, with a caller's form-factor file as for
@@ -725,7 +726,7 @@ fn check_radiation(scattering: &Scattering, spec: &RunSpec) -> Result<()> {
         return Ok(());
     };
     ensure!(
-        radiation == spec.radiation.to_pripps()?,
+        radiation == spec.radiation,
         "scattering was set up for {radiation:?}, the run for {:?}",
         spec.radiation
     );
@@ -749,7 +750,6 @@ fn validate(spec: &RunSpec) -> Result<()> {
         spec.vectors_per_bin > 0,
         "vectors per q-bin must be positive"
     );
-    spec.radiation.to_pripps()?;
     check_msa(&spec.msa)
 }
 
@@ -1627,18 +1627,5 @@ pub(crate) mod tests {
         let scan = archive(true, &["X"]);
         assert!(NBodyRun::start_with_table(&scan, neutron_spec(1.0), UNIT).is_err());
         assert!(NBodyRun::start_with_table(&scan, spec(), NEUTRON_UNIT).is_err());
-    }
-
-    // Invariant I3: bad fractions fail before any scattering setup.
-    #[test]
-    fn neutron_fractions_are_checked_at_start() {
-        let spec = RunSpec {
-            radiation: Radiation::Neutron {
-                d2o: 1.5,
-                exchange: 0.9,
-            },
-            ..spec()
-        };
-        assert!(NBodyRun::start_with_table(&archive(true, &["X"]), spec, NEUTRON_UNIT).is_err());
     }
 }

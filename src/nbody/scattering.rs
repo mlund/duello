@@ -140,8 +140,8 @@ impl Scattering {
     /// Async as GPU setup is.
     ///
     /// # Errors
-    /// If the table is for another radiation, lacks a bead kind of
-    /// `reference`, or a neutron fraction is outside [0, 1].
+    /// If the table is for another radiation or lacks a bead kind of
+    /// `reference`.
     pub async fn new(
         reference: &CgBody,
         n_bodies: usize,
@@ -153,8 +153,7 @@ impl Scattering {
     ) -> Result<Self> {
         let mut scattering = Self::mass_centres(n_bodies, box_length, q_max)?;
         let grid = pripps::QGrid::lattice([box_length; 3], q_max, vectors_per_bin)?;
-        let radiation = table.radiation.to_pripps()?;
-        let (yaml, kinds) = (table.yaml, &reference.kinds);
+        let (yaml, radiation, kinds) = (table.yaml, table.radiation, &reference.kinds);
         let scatterer = match device {
             Device::Cpu => {
                 pripps::BoxScatterer::new_cpu_with(yaml, radiation, kinds, n_bodies, grid)?
