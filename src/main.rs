@@ -705,7 +705,7 @@ fn do_atom_scan(cmd: &Commands) -> Result<()> {
         pair_matrix,
         generated,
         ..
-    } = PairSystem::load(PairSpec {
+    } = PairSystem::load_unchecked(PairSpec {
         a: Source::File(mol1),
         b: None,
         top: top_file.as_deref(),
@@ -719,6 +719,8 @@ fn do_atom_scan(cmd: &Commands) -> Result<()> {
         .find_name(atom)
         .ok_or_else(|| anyhow::anyhow!("Unknown atom type: {atom}"))?
         .id();
+    let test_atom = Structure::single_bead(&topology.atomkinds()[test_atom_id]);
+    pair_matrix.check_polarization_cut(&ref_a, &test_atom)?;
     if *check {
         return input_ok();
     }
@@ -790,7 +792,6 @@ fn do_atom_scan(cmd: &Commands) -> Result<()> {
         output.display()
     );
 
-    let test_atom = Structure::single_bead(&topology.atomkinds()[test_atom_id]);
     report::report_pmf(
         &samples,
         [&ref_a, &test_atom],

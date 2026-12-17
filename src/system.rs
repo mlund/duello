@@ -91,7 +91,19 @@ pub struct PairSystem {
 }
 
 impl PairSystem {
+    /// Loads A and B, refusing a polarizable A–B pair whose cutoff is too short.
     pub fn load(spec: PairSpec) -> Result<Self> {
+        let system = Self::load_unchecked(spec)?;
+        system
+            .pair_matrix
+            .check_polarization_cut(&system.ref_a, &system.ref_b)?;
+        Ok(system)
+    }
+
+    /// As [`Self::load`] but leaves A–B pairs unchecked, for callers that pair A
+    /// with something else, e.g. a test atom; check those with
+    /// [`PairMatrix::check_polarization_cut`].
+    pub fn load_unchecked(spec: PairSpec) -> Result<Self> {
         let sources: Vec<&Source> = std::iter::once(&spec.a).chain(spec.b.as_ref()).collect();
         let Loaded {
             structures,
