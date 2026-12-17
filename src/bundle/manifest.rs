@@ -1,8 +1,9 @@
 //! `manifest.json`: what the archive holds, and the format version readers check.
 
-use super::zipio::{Entry, Reader};
+use super::zipio::{Entry, Reader, Source};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use zip::DateTime;
 
 const PATH: &str = "manifest.json";
@@ -131,11 +132,15 @@ struct Head {
 /// The `.duello` container before sessions were zips.
 const OLD_MAGIC: &[u8] = b"DUELLO-SCAN\0";
 
-pub fn refuse_old_format(bytes: &[u8]) -> Result<()> {
-    ensure!(
-        !bytes.starts_with(OLD_MAGIC),
-        "older duello format; re-run the scan"
-    );
+/// Peeks at the start of `source`, then rewinds it for the zip reader.
+pub fn refuse_old_format(source: &mut impl Source) -> Result<()> {
+    let mut head = Vec::with_capacity(OLD_MAGIC.len());
+    source
+        .by_ref()
+        .take(OLD_MAGIC.len() as u64)
+        .read_to_end(&mut head)?;
+    source.rewind()?;
+    ensure!(head != OLD_MAGIC, "older duello format; re-run the scan");
     Ok(())
 }
 

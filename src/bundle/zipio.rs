@@ -4,7 +4,7 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::borrow::Cow;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
@@ -91,13 +91,19 @@ const MAX_ENTRY_BYTES: u64 = 4 << 30;
 /// Most a header may make us allocate before the bytes back it up.
 const RESERVE_LIMIT: u64 = 256 << 20;
 
+pub trait Source: Read + Seek {}
+impl<T: Read + Seek> Source for T {}
+
+/// Boxed, so readers of a file and of bytes share one type.
 pub struct Reader<'a> {
-    zip: ZipArchive<Cursor<&'a [u8]>>,
+    zip: ZipArchive<Box<dyn Source + 'a>>,
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(bytes: &'a [u8]) -> Result<Self> {
-        let zip = ZipArchive::new(Cursor::new(bytes)).context("not a duello session file")?;
+    /// Reads only the entries asked for, e.g. from a file too large to buffer.
+    pub fn from_source(source: impl Source + 'a) -> Result<Self> {
+        let source: Box<dyn Source + 'a> = Box::new(source);
+        let zip = ZipArchive::new(source).context("not a duello session file")?;
         Ok(Self { zip })
     }
 

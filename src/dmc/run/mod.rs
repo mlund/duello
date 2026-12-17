@@ -213,7 +213,6 @@ impl DynamicRun {
         let table = archive
             .table_with(spec.contact)
             .map_err(|e| DynamicsError::BadStart(format!("{e:#}")))?;
-        archive.log_cosolute(spec.contact);
         let propagator = Propagator::new(
             gpu.0.clone(),
             &table,

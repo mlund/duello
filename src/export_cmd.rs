@@ -3,9 +3,8 @@
 
 use crate::contact_args::ContactArgs;
 use crate::scan_outputs::{save_scan, save_table};
-use anyhow::{ensure, Context, Result};
-use duello::contact::CosoluteContact;
-use std::path::{Path, PathBuf};
+use anyhow::Result;
+use std::path::PathBuf;
 
 #[derive(clap::Args)]
 #[command(group(
@@ -15,9 +14,9 @@ use std::path::{Path, PathBuf};
         .args(["output", "table", "pmf"])
 ))]
 pub struct ExportArgs {
-    /// Session (.duello.zip) with a two-body scan
+    /// Session (.duello.zip) with a two-body scan; the cosolute term saved
+    /// in it is baked in unless the contact flags give another
     scan: PathBuf,
-    // The term to bake in; none exports the scan as stored.
     #[command(flatten)]
     contact: ContactArgs,
     /// Session (.duello.zip) with the term applied; it then takes no further term
@@ -32,11 +31,11 @@ pub struct ExportArgs {
 }
 
 pub fn run_export(args: &ExportArgs) -> Result<()> {
-    check_outputs(args)?;
-    let (scan, session) = crate::scan_input::load_scan(&args.scan)?;
-    let cosolute = args.contact.or(CosoluteContact::default())?;
+    let outputs = [&args.output, &args.table, &args.pmf];
+    crate::check_outputs(&args.scan, outputs.into_iter().flatten())?;
+    let (scan, mut session) = crate::scan_input::load_scan(&args.scan)?;
+    let cosolute = args.contact.resolve(&scan, session.contact)?;
     let exported = scan.with_contact(cosolute)?;
-    scan.log_cosolute(cosolute);
     info!(
         "B₂₂ = {:.4e} → {:.4e} Å³",
         scan.virial.b2(),
@@ -46,6 +45,9 @@ pub fn run_export(args: &ExportArgs) -> Result<()> {
         save_table(&exported.table, path)?;
     }
     if let Some(path) = &args.output {
+        // The term chosen here, not the one saved, so a term switched off
+        // or skipped is not added back when the session is reopened.
+        session.contact = cosolute;
         save_scan(&exported, &session, path)?;
     }
     if let Some(path) = &args.pmf {
@@ -53,43 +55,4 @@ pub fn run_export(args: &ExportArgs) -> Result<()> {
         std::fs::write(path, duello::report::pmf_csv(&exported.points))?;
     }
     Ok(())
-}
-
-/// Before any write: no output is the input, and no two share a path, as
-/// the last would silently replace the others.
-fn check_outputs(args: &ExportArgs) -> Result<()> {
-    let outputs = [&args.output, &args.table, &args.pmf];
-    let mut seen = std::collections::HashSet::new();
-    for path in outputs.into_iter().flatten() {
-        ensure!(
-            !crate::same_file(&args.scan, path),
-            "{} would overwrite the input scan; choose another path",
-            path.display()
-        );
-        ensure!(
-            seen.insert(destination(path)?),
-            "two outputs share the same path, {}",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Where `path` writes, so spellings of one file compare equal even
-/// before it exists.
-fn destination(path: &Path) -> Result<PathBuf> {
-    if let Ok(existing) = path.canonicalize() {
-        return Ok(existing);
-    }
-    let name = path
-        .file_name()
-        .with_context(|| format!("{} is not a file path", path.display()))?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("no directory {}", parent.display()))?;
-    Ok(parent.join(name))
 }

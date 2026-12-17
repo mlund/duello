@@ -606,8 +606,8 @@ impl ScanArchive {
 
     /// The scan table with `cosolute`'s contact energy added per pose; the
     /// table itself when the cosolute is off. Quiet, as results such as
-    /// binding modes are derived again on every session save; commands
-    /// report the term once with [`log_cosolute`](Self::log_cosolute).
+    /// binding modes are derived again on every session save; the CLI
+    /// reports the term once, in `ContactArgs::resolve`.
     ///
     /// # Errors
     /// If the cosolute is on but the scan has no contact table.
@@ -653,17 +653,6 @@ impl ScanArchive {
             topology_yaml: self.topology_yaml.clone(),
             contact: ScanContact::Applied(cosolute),
         })
-    }
-
-    /// The term and its caveats, once per command or run; nothing when off.
-    pub fn log_cosolute(&self, cosolute: CosoluteContact) {
-        if !cosolute.is_active() {
-            return;
-        }
-        log::info!("Cosolute contact term: {cosolute}");
-        for warning in self.contact_warnings(cosolute) {
-            log::warn!("{warning}");
-        }
     }
 
     /// The caveats of `cosolute` on this scan: [`contact_warning`](Self::contact_warning)

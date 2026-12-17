@@ -77,16 +77,27 @@ impl Bundle {
         }
     }
 
+    /// The session and its two-body scan, if any, without reading the
+    /// other parts, so a large trajectory is neither buffered nor decoded.
+    ///
+    /// # Errors
+    /// As [`from_zip`](Self::from_zip), for the parts read.
+    pub fn scan_from(source: impl zipio::Source) -> Result<(Session, Option<ScanArchive>)> {
+        let opened = Opened::new(source)?;
+        Ok((opened.session, opened.scan))
+    }
+
     pub fn from_zip(bytes: &[u8]) -> Result<Self> {
-        manifest::refuse_old_format(bytes)?;
-        let mut zip = Reader::new(bytes)?;
-        let manifest = Manifest::read(&mut zip)?;
+        let Opened {
+            mut zip,
+            manifest,
+            session,
+            scan,
+        } = Opened::new(std::io::Cursor::new(bytes))?;
         let has = |part| manifest.parts.contains(&part);
         Ok(Self {
-            session: canonical::read_session(&mut zip)?,
-            scan: has(Part::Twobody)
-                .then(|| canonical::read_scan(&mut zip))
-                .transpose()?,
+            session,
+            scan,
             run: has(Part::Manybody)
                 .then(|| canonical::read_run(&mut zip))
                 .transpose()?,
@@ -99,6 +110,35 @@ impl Bundle {
             dynamic_trajectory: has(Part::DynamicTrajectory)
                 .then(|| zip.bytes(canonical::DYNAMIC_TRAJECTORY))
                 .transpose()?,
+        })
+    }
+}
+
+/// What every reader takes from a session file; the zip stays open for
+/// the rest.
+struct Opened<'a> {
+    zip: Reader<'a>,
+    manifest: Manifest,
+    session: Session,
+    scan: Option<ScanArchive>,
+}
+
+impl<'a> Opened<'a> {
+    fn new(mut source: impl zipio::Source + 'a) -> Result<Self> {
+        manifest::refuse_old_format(&mut source)?;
+        let mut zip = Reader::from_source(source)?;
+        let manifest = Manifest::read(&mut zip)?;
+        let session = canonical::read_session(&mut zip)?;
+        let scan = manifest
+            .parts
+            .contains(&Part::Twobody)
+            .then(|| canonical::read_scan(&mut zip))
+            .transpose()?;
+        Ok(Self {
+            zip,
+            manifest,
+            session,
+            scan,
         })
     }
 }
