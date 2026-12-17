@@ -1,7 +1,10 @@
-//! Runs `duello scan` and writes its files, most valuable first.
+//! Runs `duello scan` and writes its files, most valuable first; also the
+//! scan writers `export` shares.
 
 use anyhow::Result;
+use duello::archive::{ScanArchive, Session};
 use duello::pair_scan::{Engine, PairScan, ScanOutput, ScanProgress};
+use duello::Table6DAdaptive;
 use indicatif::ProgressBar;
 use std::cell::OnceCell;
 use std::ops::ControlFlow;
@@ -22,7 +25,7 @@ pub fn run(scan: &PairScan, engine: Engine, paths: &Paths) -> Result<()> {
     write_energies(energies.output(), paths)?;
     let output = with_contact_bar(|progress| energies.complete(Some(progress)))?;
     if let Some(path) = paths.session {
-        write_session(&output, path)?;
+        save_scan(&output.archive, &Default::default(), path)?;
     }
     // Last: the trajectory can run to tens of GB, and losing the primary
     // results to a full disk would waste the whole scan.
@@ -53,8 +56,7 @@ fn with_contact_bar<T>(f: impl FnOnce(&dyn Fn(ScanProgress) -> ControlFlow<()>) 
 fn write_energies(scan: &ScanOutput, paths: &Paths) -> Result<()> {
     let archive = &scan.archive;
     if let Some(path) = paths.table {
-        info!("Saving adaptive 6D table to {}", path.display());
-        archive.table.save(path)?;
+        save_table(&archive.table, path)?;
     }
     let [a, b] = &scan.bodies;
     let settings = &archive.settings;
@@ -67,11 +69,18 @@ fn write_energies(scan: &ScanOutput, paths: &Paths) -> Result<()> {
     )
 }
 
-fn write_session(scan: &ScanOutput, path: &Path) -> Result<()> {
+/// A plain table, as Faunus and `diffusion` read it.
+pub fn save_table(table: &Table6DAdaptive<f32>, path: &Path) -> Result<()> {
+    info!("Saving adaptive 6D table to {}", path.display());
+    table.save(path)
+}
+
+/// `scan` with `session`'s inputs and no many-body results.
+pub fn save_scan(scan: &ScanArchive, session: &Session, path: &Path) -> Result<()> {
     info!("Saving scan session to {}", path.display());
     let bundle = duello::bundle::BundleRef {
-        session: &Default::default(),
-        scan: Some(&scan.archive),
+        session,
+        scan: Some(scan),
         run: None,
         trajectory: None,
         dynamics: None,

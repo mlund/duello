@@ -13,8 +13,10 @@
 // limitations under the license.
 
 mod contact_args;
+mod export_cmd;
 mod modes_cmd;
 mod nbody_cmd;
+mod scan_input;
 mod scan_outputs;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -426,6 +428,28 @@ enum Commands {
     /// Rank a saved scan's poses by their B₂ contribution, grouped into
     /// binding modes; writes a table, CG poses and all-atom models
     Modes(modes_cmd::ModesArgs),
+    /// Write a saved scan's table, session or PMF with a cosolute contact
+    /// term baked in, for loaders such as Faunus that cannot add it
+    Export(export_cmd::ExportArgs),
+}
+
+/// Whether two paths, however spelled, name one existing file; guards
+/// inputs against being overwritten.
+/// On Unix by device and inode, which also sees through hard links.
+pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (a.metadata(), b.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Mirrors faunus `--check`, so scripts can validate inputs cheaply.
@@ -892,6 +916,7 @@ fn do_main() -> Result<()> {
             Commands::Nbody(args) => nbody_cmd::run_nbody(&args)?,
             Commands::NbodyExpand(args) => nbody_cmd::run_expand(&args)?,
             Commands::Modes(args) => modes_cmd::run_modes(&args)?,
+            Commands::Export(args) => export_cmd::run_export(&args)?,
         },
         None => {
             bail!("No command given");
