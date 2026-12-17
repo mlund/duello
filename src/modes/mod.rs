@@ -586,7 +586,7 @@ mod tests {
     /// `archive` with contact area `area` (Å²) wherever B sits towards vertex
     /// `v`, and none elsewhere.
     fn with_contact_towards(mut archive: ScanArchive, v: usize, area: f64) -> ScanArchive {
-        use crate::contact::{every_pose, ContactSettings, ContactTable};
+        use crate::contact::{every_pose, ContactSettings, ContactTable, ScanContact};
         let builder = builder(&archive);
         let toward = Vector3::from(builder.vertex_directions(builder.current_level())[v]);
         let table = ContactTable::tabulate(
@@ -604,7 +604,7 @@ mod tests {
                 }
             },
         );
-        archive.contact = Some(table.unwrap());
+        archive.contact = ScanContact::Areas(Box::new(table.unwrap()));
         archive
     }
 

@@ -917,11 +917,11 @@ mod tests {
         let scan = PairScan::prepare(contact_request(&peptide)).unwrap();
         let energies = scan.run_energies(Engine::Reference, None).unwrap();
         let before = energies.output();
-        assert!(before.archive.contact.is_none());
+        assert!(before.archive.contact.areas().is_none());
         let table = before.archive.table.to_bytes().unwrap();
         let samples = before.samples.len();
         let after = energies.complete(None).unwrap();
-        assert!(after.archive.contact.is_some());
+        assert!(after.archive.contact.areas().is_some());
         assert_eq!(after.archive.table.to_bytes().unwrap(), table);
         assert_eq!(after.samples.len(), samples);
     }
@@ -935,7 +935,7 @@ mod tests {
         let mut steps = pollster::block_on(scan.run_async(Engine::Reference, None)).unwrap();
         while pollster::block_on(steps.step(None)).unwrap() {}
         let not_sync = steps.finish().unwrap();
-        assert!(not_sync.contact.is_some());
+        assert!(not_sync.contact.areas().is_some());
         let bytes = crate::bundle::scan_bytes;
         assert!(bytes(&not_sync) == bytes(&sync), "archives differ");
     }

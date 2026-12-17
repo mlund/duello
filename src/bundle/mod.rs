@@ -105,10 +105,11 @@ impl Bundle {
 
 impl BundleRef<'_> {
     pub fn to_zip(&self, extracts: &Extracts) -> Result<Vec<u8>> {
-        let mut entries = canonical::session_entries(self.session)?;
+        let session = self.session_as_saved();
+        let mut entries = canonical::session_entries(&session)?;
         if let Some(scan) = self.scan {
             entries.extend(canonical::scan_entries(scan)?);
-            entries.extend(extracts::twobody(scan, self.session));
+            entries.extend(extracts::twobody(scan, &session));
         }
         if let Some(run) = self.run {
             entries.extend(canonical::run_entries(run, self.trajectory)?);
@@ -123,10 +124,28 @@ impl BundleRef<'_> {
         }
         entries.extend(onebody::entries(&extracts.molecules));
         let now = manifest::now();
-        let manifest = Manifest::new(self.parts(), &now, self.has_neutrons());
+        let needs = manifest::Needs {
+            neutrons: self.has_neutrons(),
+            applied_contact: self.has_applied_scan(),
+        };
+        let manifest = Manifest::new(self.parts(), &now, needs);
         entries.insert(0, manifest.entry()?);
         let entries = fair::with_metadata(entries, manifest.created())?;
         zipio::write_zip(&entries, now.zip())
+    }
+
+    /// The session with its cosolutes off if the scan already includes one,
+    /// so the reopened session never adds the term twice.
+    fn session_as_saved(&self) -> std::borrow::Cow<'_, Session> {
+        if self.has_applied_scan() && self.session.has_cosolute() {
+            std::borrow::Cow::Owned(self.session.without_cosolutes())
+        } else {
+            std::borrow::Cow::Borrowed(self.session)
+        }
+    }
+
+    fn has_applied_scan(&self) -> bool {
+        self.scan.is_some_and(|s| s.contact.applied().is_some())
     }
 
     /// A neutron run, or neutron settings for the next one.
