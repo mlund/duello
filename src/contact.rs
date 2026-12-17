@@ -296,6 +296,34 @@ impl std::fmt::Display for CosoluteContact {
     }
 }
 
+/// What a scan holds of the cosolute contact term. One enum, so a scan can
+/// never carry areas for a term it already includes.
+#[derive(Clone, Debug, Default)]
+pub enum ScanContact {
+    #[default]
+    None,
+    /// Areas on the scan's own table, for any (ε, C₃) at run time.
+    Areas(Box<ContactTable>),
+    /// Already in table, PMF and B₂₂; a further term would count twice.
+    Applied(CosoluteContact),
+}
+
+impl ScanContact {
+    pub fn areas(&self) -> Option<&ContactTable> {
+        match self {
+            Self::Areas(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    pub fn applied(&self) -> Option<CosoluteContact> {
+        match self {
+            Self::Applied(cosolute) => Some(*cosolute),
+            _ => None,
+        }
+    }
+}
+
 /// Contact areas (Å²) tabulated on a scan table's own layout, up to the
 /// distance where bodies can no longer touch.
 #[derive(Clone, Debug)]
@@ -495,6 +523,20 @@ impl ContactTable {
         &self.settings
     }
 
+    /// Lowest and highest contact energy (kJ/mol) `cosolute` gives over the
+    /// tabulated areas, to show how large the term is.
+    fn energy_range(&self, cosolute: CosoluteContact) -> (f64, f64) {
+        let min_area = self
+            .areas
+            .data
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let [a, b] =
+            [f64::from(min_area), self.max_area].map(|area| cosolute.energy_per_area() * area);
+        (a.min(b), a.max(b))
+    }
+
     /// `base` with the cosolute's contact energy added per pose. Scalar slabs
     /// take the Boltzmann average at `temperature` (K), as the contact area
     /// within one need not be as flat as the energy.
@@ -518,7 +560,7 @@ impl ScanArchive {
     ///
     /// # Errors
     /// If the settings are invalid for these bodies' atom kinds, or
-    /// `on_progress` cancels the pass.
+    /// `on_progress` cancels the pass, or the scan has its term already applied.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tabulate_contact(
         &mut self,
@@ -527,6 +569,7 @@ impl ScanArchive {
         kinds: &[AtomKind],
         on_progress: OnContactProgress,
     ) -> Result<()> {
+        self.refuse_applied()?;
         let [a, b] = bodies;
         let surface = ContactSurface::new(a, b, kinds, settings)?;
         let mut pass = pollster::block_on(self.contact_pass(surface, settings.clone()));
@@ -548,11 +591,13 @@ impl ScanArchive {
     /// Keeps a finished `pass` as this scan's contact table.
     ///
     /// # Errors
-    /// If `pass` is unfinished or came from another scan.
+    /// If `pass` is unfinished or came from another scan, or the scan has
+    /// its term already applied.
     pub(crate) fn finish_contact(&mut self, pass: ContactPass) -> Result<()> {
+        self.refuse_applied()?;
         let table = pass.finish(&self.table)?;
         log::info!("Tabulated contact areas up to R = {:.1} Å", table.reach);
-        self.contact = Some(table);
+        self.contact = ScanContact::Areas(Box::new(table));
         if let Some(warning) = self.contact_warning() {
             log::warn!("{warning}");
         }
@@ -578,6 +623,38 @@ impl ScanArchive {
         )?))
     }
 
+    /// This scan with `cosolute` baked into table, PMF and B₂₂, for loaders
+    /// that cannot add the term themselves; identity when the cosolute is off.
+    ///
+    /// # Errors
+    /// If the cosolute is on but the scan has no contact areas, or B₂₂
+    /// cannot be integrated.
+    pub fn with_contact(&self, cosolute: CosoluteContact) -> Result<ScanArchive> {
+        let Some(areas) = self.contact_for(cosolute)? else {
+            return Ok(self.clone());
+        };
+        let kt = crate::thermal_energy(self.settings.temperature);
+        let (lo, hi) = areas.energy_range(cosolute);
+        log::debug!(
+            "Contact energy −ε·C₃·A spans {lo:.2} to {hi:.2} kJ/mol ({:.2} to {:.2} kT)",
+            lo / kt,
+            hi / kt
+        );
+        // Through the runtime paths, so a baked scan cannot drift from them.
+        let (points, virial) = self.thermodynamics(cosolute)?;
+        // Every field named, so a new one needs a decision here.
+        Ok(ScanArchive {
+            settings: self.settings.clone(),
+            backend: self.backend,
+            table: self.table_with(cosolute)?.into_owned(),
+            bodies: self.bodies.clone(),
+            points,
+            virial,
+            topology_yaml: self.topology_yaml.clone(),
+            contact: ScanContact::Applied(cosolute),
+        })
+    }
+
     /// The term and its caveats, once per command or run; nothing when off.
     pub fn log_cosolute(&self, cosolute: CosoluteContact) {
         if !cosolute.is_active() {
@@ -599,20 +676,32 @@ impl ScanArchive {
     }
 
     /// The contact table an active `cosolute` needs, or `None` when it is off.
+    /// The one place a term is added, so it can never be added twice.
     fn contact_for(&self, cosolute: CosoluteContact) -> Result<Option<&ContactTable>> {
         if !cosolute.is_active() {
             return Ok(None);
         }
+        match &self.contact {
+            ScanContact::Areas(table) => Ok(Some(table)),
+            ScanContact::Applied(applied) => Err(already_applied(*applied)),
+            ScanContact::None => {
+                anyhow::bail!("a cosolute contact term needs a scan made with --contact")
+            }
+        }
+    }
+
+    /// Fails if the term is already in the table, PMF and B₂₂, which neither
+    /// a second term nor new areas may then touch.
+    fn refuse_applied(&self) -> Result<()> {
         self.contact
-            .as_ref()
-            .map(Some)
-            .context("a cosolute contact term needs a scan made with --contact")
+            .applied()
+            .map_or(Ok(()), |c| Err(already_applied(c)))
     }
 
     /// Set if bodies can still touch beyond `rmax`, where the tail fit takes
     /// over without a contact term.
     fn contact_warning(&self) -> Option<String> {
-        let reach = self.contact.as_ref()?.reach;
+        let reach = self.contact.areas()?.reach;
         (reach > self.table.rmax).then(|| {
             format!(
                 "Contacts can occur out to R = {reach:.1} Å, beyond R_max = {:.1} Å; \
@@ -626,7 +715,7 @@ impl ScanArchive {
     /// skipped as too repulsive, which then miss their contact energy: when
     /// the largest tabulated area lowers a pose by over half the threshold.
     fn cosolute_warning(&self, cosolute: CosoluteContact) -> Option<String> {
-        let contact = self.contact.as_ref()?;
+        let contact = self.contact.areas()?;
         let kt = crate::thermal_energy(self.settings.temperature);
         let deepest = -cosolute.energy_per_area() * contact.max_area / kt;
         let skip = contact.settings.skip_above;
@@ -672,6 +761,10 @@ impl ScanArchive {
         let virial = self.virial.with_pmf(&points)?;
         Ok((points, virial))
     }
+}
+
+fn already_applied(applied: CosoluteContact) -> anyhow::Error {
+    anyhow::anyhow!("this scan has a cosolute contact term already applied ({applied})")
 }
 
 /// Boltzmann sample over one R-bin of a table, solid-angle weighted.
@@ -763,6 +856,22 @@ mod tests {
         assert!(format!("{refused:#}").contains("molecule 2"), "{refused:#}");
     }
 
+    // Invariant I1: new areas on a baked scan would hide its applied term,
+    // letting a second one in; the marker survives the refusal.
+    #[test]
+    fn tabulating_contact_on_an_applied_scan_is_refused() {
+        use super::thermodynamics_tests::with_area;
+        let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
+        let mut scan = with_area(50.0).with_contact(cosolute).unwrap();
+        let top = topology();
+        let leu = Structure::from_xyz_str("1\n\nLEU 0 0 0\n", top.atomkinds()).unwrap();
+        let settings = ContactSettings::default();
+        let refused = scan.tabulate_contact(&settings, [&leu, &leu], top.atomkinds(), None);
+        let message = format!("{:#}", refused.unwrap_err());
+        assert!(message.contains("already applied"), "{message}");
+        assert_eq!(scan.contact.applied(), Some(cosolute));
+    }
+
     /// The cutoff must not drop a touching pair: just inside it the inflated
     /// spheres still overlap.
     #[test]
@@ -789,7 +898,7 @@ pub(crate) mod thermodynamics_tests {
             None,
             move |_| a,
         );
-        archive.contact = Some(table.unwrap());
+        archive.contact = ScanContact::Areas(Box::new(table.unwrap()));
         archive
     }
 
@@ -865,6 +974,125 @@ pub(crate) mod thermodynamics_tests {
         assert!(virial.b2() < archive.virial.b2());
     }
 
+    // Invariant I3: at a mesh node the baked table is base + (−ε·C₃)·A.
+    #[test]
+    fn exported_table_at_mesh_node_is_base_plus_contact() {
+        let archive = with_area(50.0);
+        let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
+        let exported = archive.with_contact(cosolute).unwrap();
+        let (base, _) = archive.table.energies_at_r(0).unwrap();
+        let (baked, _) = exported.table.energies_at_r(0).unwrap();
+        for (b, e) in base.iter().zip(&baked) {
+            assert!((e - (b - 0.02 * 0.5 * 50.0)).abs() < 1e-5, "{b} → {e}");
+        }
+        let (far, _) = exported.table.energies_at_r(1).unwrap();
+        assert_eq!(far, archive.table.energies_at_r(1).unwrap().0);
+    }
+
+    // Invariant I4: a baked scan read with the term off equals the runtime
+    // merge of the original.
+    #[test]
+    fn exported_scan_equals_runtime_merge() {
+        let archive = with_area(50.0);
+        let (on, off) = (
+            CosoluteContact::new(0.02, 0.5).unwrap(),
+            CosoluteContact::default(),
+        );
+        let exported = archive.with_contact(on).unwrap();
+        let bytes = |t: &Table6DAdaptive<f32>| t.to_bytes().unwrap();
+        assert_eq!(
+            bytes(&exported.table_with(off).unwrap()),
+            bytes(&archive.table_with(on).unwrap())
+        );
+        let (points, virial) = exported.thermodynamics(off).unwrap();
+        let (expected_points, expected_virial) = archive.thermodynamics(on).unwrap();
+        assert_eq!(format!("{points:?}"), format!("{expected_points:?}"));
+        assert_eq!(virial.b2(), expected_virial.b2());
+    }
+
+    // Invariant I1: a baked scan keeps the term, not the areas.
+    #[test]
+    fn export_drops_areas_and_records_term() {
+        let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
+        let exported = with_area(50.0).with_contact(cosolute).unwrap();
+        assert!(matches!(exported.contact, ScanContact::Applied(c) if c == cosolute));
+    }
+
+    // Invariant I2: an active term on a baked scan fails on every path; off,
+    // the baked results come back.
+    #[test]
+    fn applying_twice_is_an_error() {
+        let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
+        let exported = with_area(50.0).with_contact(cosolute).unwrap();
+        let again = CosoluteContact::new(0.01, 1.0).unwrap();
+        let errors = [
+            exported.with_contact(again).err(),
+            exported.table_with(again).err(),
+            exported.thermodynamics(again).err(),
+        ];
+        for error in errors {
+            let message = format!("{:#}", error.expect("must fail"));
+            assert!(message.contains("already applied"), "{message}");
+            assert!(message.contains(&cosolute.to_string()), "{message}");
+        }
+        let off = CosoluteContact::default();
+        assert!(exported.with_contact(off).is_ok());
+        assert!(exported.table_with(off).is_ok());
+        assert!(exported.thermodynamics(off).is_ok());
+    }
+
+    // Invariant I5: an inactive term changes nothing and keeps the areas.
+    #[test]
+    fn inactive_export_is_identity() {
+        let archive = with_area(50.0);
+        let exported = archive.with_contact(CosoluteContact::default()).unwrap();
+        assert_eq!(
+            exported.table.to_bytes().unwrap(),
+            archive.table.to_bytes().unwrap()
+        );
+        assert_eq!(
+            format!("{:?}", exported.points),
+            format!("{:?}", archive.points)
+        );
+        assert_eq!(exported.virial.b2(), archive.virial.b2());
+        assert!(exported.contact.areas().is_some());
+    }
+
+    #[test]
+    fn export_without_areas_is_an_error() {
+        let error = archive()
+            .with_contact(CosoluteContact::new(0.02, 0.5).unwrap())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("--contact"), "{error:#}");
+    }
+
+    // The logged range spans the tabulated areas, ordered for either sign of ε.
+    #[test]
+    fn contact_energy_range_spans_tabulated_areas() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let alternating = move |_| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n.is_multiple_of(2) {
+                10.0
+            } else {
+                40.0
+            }
+        };
+        let base = archive().table;
+        let spec = every_pose(1);
+        let settings = ContactSettings::default();
+        let table = ContactTable::tabulate(&base, spec, 0.0, settings, None, alternating).unwrap();
+        let close = |eps, (lo_want, hi_want): (f64, f64)| {
+            let (lo, hi) = table.energy_range(CosoluteContact::new(eps, 0.5).unwrap());
+            assert!(
+                (lo - lo_want).abs() < 1e-12 && (hi - hi_want).abs() < 1e-12,
+                "{lo} {hi}"
+            );
+        };
+        close(0.02, (-0.4, -0.1));
+        close(-0.02, (0.1, 0.4));
+    }
+
     #[test]
     fn negative_molarity_is_refused() {
         assert!(CosoluteContact::new(0.02, -0.1).is_err());
@@ -909,7 +1137,7 @@ mod scalar_slab_tests {
             None,
             |p| 100.0 * (p.separation().z / p.r()).max(0.0).powi(4),
         );
-        archive.contact = Some(table.unwrap());
+        archive.contact = ScanContact::Areas(Box::new(table.unwrap()));
         let (points, _) = archive
             .thermodynamics(CosoluteContact::new(0.1, 1.0).unwrap())
             .unwrap();

@@ -576,10 +576,7 @@ fn a_version_9_scan_with_a_spline_cutoff_reads() {
     assert!(entry_json(&zip, "twobody/scan.json")["settings"]
         .get("cutoff")
         .is_none());
-    assert_eq!(
-        entry_json(&zip, "manifest.json")["version"],
-        manifest::WITHOUT_NEUTRONS
-    );
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 13);
 
     let v9 = with_version(&zip, 9);
     let v9 = with_entry_edited(&v9, "twobody/scan.json", |_, bytes| {
@@ -612,10 +609,7 @@ fn a_session_with_dynamics_round_trips() {
 #[test]
 fn a_version_10_session_opens_without_dynamics() {
     let zip = full().to_zip(&Extracts::default()).unwrap();
-    assert_eq!(
-        entry_json(&zip, "manifest.json")["version"],
-        manifest::WITHOUT_NEUTRONS
-    );
+    assert_eq!(entry_json(&zip, "manifest.json")["version"], 13);
     let v10 = with_version(&zip, 10);
     let restored = Bundle::from_zip(&v10).unwrap();
     assert!(restored.dynamics.is_none() && restored.dynamic_trajectory.is_none());
@@ -653,6 +647,11 @@ fn bundles_without_neutrons_stay_version_13() {
     };
     assert_eq!(version_of(&scan_only), 13);
     assert_eq!(version_of(&full()), 13);
+    let with_areas = Bundle {
+        scan: Some(with_contact(&archive().table)),
+        ..Default::default()
+    };
+    assert_eq!(version_of(&with_areas), 13);
 }
 
 /// Format 13 has no radiation, so an X-ray run must not write one.
@@ -717,7 +716,7 @@ fn with_contact(on: &crate::Table6DAdaptive<f32>) -> ScanArchive {
         skip_above: 30.0,
     };
     let table = ContactTable::tabulate(on, every_pose(1), 0.0, settings, None, |p| p.r() * 10.0);
-    scan.contact = Some(table.unwrap());
+    scan.contact = crate::contact::ScanContact::Areas(Box::new(table.unwrap()));
     scan
 }
 
@@ -731,8 +730,8 @@ fn contact_archive_round_trips() {
         ..Default::default()
     };
     let restored = round_trip(&bundle).scan.unwrap();
-    let contact = restored.contact.as_ref().unwrap();
-    let original = scan.contact.as_ref().unwrap();
+    let contact = restored.contact.areas().unwrap();
+    let original = scan.contact.areas().unwrap();
     assert_eq!(contact.settings(), original.settings());
     assert_eq!(contact.reach(), original.reach());
     let cosolute = CosoluteContact::new(0.03, 1.0).unwrap();
@@ -803,4 +802,129 @@ fn a_neutron_run_round_trips() {
     let restored = round_trip(&bundle).run.unwrap();
     assert_eq!(restored.spec.radiation, spec.radiation);
     assert_eq!(Some(restored), bundle.run);
+}
+
+fn applied_scan() -> (ScanArchive, crate::contact::CosoluteContact) {
+    let cosolute = crate::contact::CosoluteContact::new(0.02, 0.5).unwrap();
+    let scan = crate::contact::thermodynamics_tests::with_area(50.0);
+    (scan.with_contact(cosolute).unwrap(), cosolute)
+}
+
+// Invariant I7: only a baked term needs format 15, so a reader that would
+// show it as an unlabelled scan refuses it; the term survives a save.
+#[test]
+fn applied_bundle_is_v15_and_round_trips() {
+    let (scan, cosolute) = applied_scan();
+    let bundle = Bundle {
+        scan: Some(scan.clone()),
+        ..Default::default()
+    };
+    assert_eq!(version_of(&bundle), 15);
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    assert!(!entry_names(&zip)
+        .iter()
+        .any(|n| n == "twobody/contact.bin.gz"));
+    let restored = Bundle::from_zip(&zip).unwrap().scan.unwrap();
+    assert_same_scan(&restored, &scan);
+    assert_eq!(restored.contact.applied(), Some(cosolute));
+}
+
+// Invariant I1 at the reader: a hand-edited scan with areas and an applied
+// term would add the term twice.
+#[test]
+fn areas_and_applied_together_is_rejected() {
+    let bundle = Bundle {
+        scan: Some(with_contact(&archive().table)),
+        ..Default::default()
+    };
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    let applied = serde_json::to_value(applied_scan().1).unwrap();
+    let edited = with_entry_edited(&zip, "twobody/scan.json", |_, bytes| {
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        json["applied"] = applied.clone();
+        *bytes = serde_json::to_vec(&json).unwrap();
+    });
+    let error = load_error(&edited);
+    assert!(error.contains("applied"), "{error}");
+}
+
+// Invariant I2 on save: a session cosolute on a baked scan is not added
+// again; the session still saves, with the baked PMF.
+#[test]
+fn a_session_cosolute_on_an_applied_scan_still_saves() {
+    let (scan, cosolute) = applied_scan();
+    let bundle = Bundle {
+        session: Session {
+            contact: cosolute,
+            ..session()
+        },
+        scan: Some(scan.clone()),
+        ..Default::default()
+    };
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    let pmf = entry_text(&zip, "twobody/pmf.csv");
+    assert_eq!(pmf, crate::report::pmf_csv(&scan.points));
+}
+
+// Invariant I5 at the reader: an inactive term marked applied would refuse
+// every later term while including none.
+#[test]
+fn an_inactive_applied_term_is_refused() {
+    let bundle = Bundle {
+        scan: Some(archive()),
+        ..Default::default()
+    };
+    let zip = bundle.to_zip(&Extracts::default()).unwrap();
+    let inactive = serde_json::to_value(crate::contact::CosoluteContact::default()).unwrap();
+    let edited = with_entry_edited(&zip, "twobody/scan.json", |_, bytes| {
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        json["applied"] = inactive.clone();
+        *bytes = serde_json::to_vec(&json).unwrap();
+    });
+    let error = load_error(&edited);
+    assert!(error.contains("inactive"), "{error}");
+}
+
+// Invariant I2 through a save: the session's cosolute on an applied scan is
+// saved off, else every path taking it, such as `modes`, fails on reopening.
+#[test]
+fn a_saved_session_reopens_with_a_usable_cosolute() {
+    let (scan, cosolute) = applied_scan();
+    let bundle = Bundle {
+        session: Session {
+            contact: cosolute,
+            ..session()
+        },
+        scan: Some(scan),
+        ..Default::default()
+    };
+    let restored = Bundle::from_zip(&bundle.to_zip(&Extracts::default()).unwrap()).unwrap();
+    let scan = restored.scan.unwrap();
+    let shown = scan.thermodynamics(restored.session.contact);
+    assert!(
+        shown.is_ok(),
+        "reopened session unusable: {:#}",
+        shown.unwrap_err()
+    );
+}
+
+// Invariant I2 through a save: saved many-body inputs carry a cosolute too,
+// which an applied scan must not take again.
+#[test]
+fn a_run_cosolute_on_an_applied_scan_is_saved_off() {
+    let (scan, cosolute) = applied_scan();
+    let mut spec = crate::nbody::RunSpec::new(10, 0.001);
+    spec.contact = cosolute;
+    let bundle = Bundle {
+        session: Session {
+            run: Some(spec),
+            ..session()
+        },
+        scan: Some(scan),
+        ..Default::default()
+    };
+    let restored = round_trip(&bundle);
+    let run = restored.session.run.unwrap();
+    assert!(!run.contact.is_active(), "{:?}", run.contact);
+    assert_eq!(restored.session.structures, bundle.session.structures);
 }

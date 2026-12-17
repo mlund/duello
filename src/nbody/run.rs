@@ -871,7 +871,7 @@ pub(crate) mod tests {
             points: vec![],
             virial: crate::VirialCoeff::from_raw_parts(0.0, 5.0),
             topology_yaml: String::new(),
-            contact: None,
+            contact: Default::default(),
         }
     }
 

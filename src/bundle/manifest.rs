@@ -19,10 +19,40 @@ const FORMAT: &str = "duello-session";
 /// Version 14: a run records its radiation; older runs were X-ray. Written
 /// only for neutron runs, so an older duello refuses those rather than show
 /// them as X-ray, and still reads everything else.
-pub const FORMAT_VERSION: u32 = 14;
+///
+/// Version 15: a scan may have its cosolute contact term already applied.
+/// Written only for such scans, so an older reader refuses them rather than
+/// show the merged table as the scan's own.
+pub const FORMAT_VERSION: u32 = 15;
 
-/// What a session without neutron runs is written as.
-pub(super) const WITHOUT_NEUTRONS: u32 = 13;
+/// What every session is written as at least.
+const BASE: u32 = 13;
+/// First version with neutron runs.
+const NEUTRONS: u32 = 14;
+/// First version with an applied contact term.
+const APPLIED_CONTACT: u32 = 15;
+
+/// What a session needs beyond [`BASE`], so it is written as the oldest
+/// version that holds it.
+#[derive(Clone, Copy, Default)]
+pub struct Needs {
+    /// A neutron run or setting.
+    pub neutrons: bool,
+    /// A scan with its contact term applied.
+    pub applied_contact: bool,
+}
+
+impl Needs {
+    fn version(self) -> u32 {
+        [
+            (self.neutrons, NEUTRONS),
+            (self.applied_contact, APPLIED_CONTACT),
+        ]
+        .into_iter()
+        .filter_map(|(needed, version)| needed.then_some(version))
+        .fold(BASE, u32::max)
+    }
+}
 
 /// Oldest version still read. Version 9 also recorded a global spline cutoff,
 /// dropped on read: its stored tables were splined and shifted at that cutoff,
@@ -53,15 +83,11 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The oldest version that holds it: 14 only with `neutrons`.
-    pub fn new(parts: Vec<Part>, created: &Civil, neutrons: bool) -> Self {
+    /// The oldest version that holds what `needs` lists.
+    pub fn new(parts: Vec<Part>, created: &Civil, needs: Needs) -> Self {
         Self {
             format: FORMAT.into(),
-            version: if neutrons {
-                FORMAT_VERSION
-            } else {
-                WITHOUT_NEUTRONS
-            },
+            version: needs.version(),
             duello: crate::VERSION.into(),
             created: created.iso(),
             parts,

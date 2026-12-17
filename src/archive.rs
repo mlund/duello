@@ -141,7 +141,7 @@ pub struct ScanArchive {
     pub virial: VirialCoeff,
     pub topology_yaml: String,
     /// Cosolute contact areas on `table`'s layout, if the scan tabulated them.
-    pub contact: Option<crate::contact::ContactTable>,
+    pub contact: crate::contact::ScanContact,
 }
 
 /// The web app's inputs, so opening a session restores the user's work;
@@ -208,7 +208,7 @@ impl ScanArchive {
             points: pmf.points,
             virial: pmf.virial,
             topology_yaml,
-            contact: None,
+            contact: Default::default(),
         })
     }
 
@@ -281,6 +281,22 @@ pub(crate) fn xyz_with_comment<'a>(
 }
 
 impl Session {
+    /// Whether any input carries an active cosolute contact term.
+    pub(crate) fn has_cosolute(&self) -> bool {
+        let run = self.run.as_ref().is_some_and(|r| r.contact.is_active());
+        self.contact.is_active() || run
+    }
+
+    /// This session with every cosolute contact term off.
+    pub(crate) fn without_cosolutes(&self) -> Self {
+        let mut session = self.clone();
+        session.contact = Default::default();
+        if let Some(run) = &mut session.run {
+            run.contact = Default::default();
+        }
+        session
+    }
+
     /// Restoring indexes `structures` by `scanned`.
     pub(crate) fn check_consistency(&self) -> Result<()> {
         let n = self.structures.len();
@@ -405,7 +421,7 @@ pub(crate) mod tests {
             virial: VirialCoeff::from_pmf([(5.0, 1.5), (6.0, -0.25)], None).unwrap(),
             points,
             topology_yaml: "atoms: []".into(),
-            contact: None,
+            contact: Default::default(),
         }
     }
 

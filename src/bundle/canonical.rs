@@ -4,7 +4,7 @@ use super::zipio::{Entry, Packing, Reader};
 use crate::archive::{
     CgBody, FreeSaltEstimate, ScanArchive, ScanBackend, ScanSettings, Session, StructureFile,
 };
-use crate::contact::{ContactSettings, ContactTable, CosoluteContact};
+use crate::contact::{ContactSettings, ContactTable, CosoluteContact, ScanContact};
 use crate::dmc::DynamicRecord;
 use crate::nbody::{RunRecord, RunSpec};
 use crate::report::PmfPoint;
@@ -60,6 +60,9 @@ struct ScanJson {
     /// Present when `CONTACT` holds a contact-area table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contact: Option<ContactJson>,
+    /// The cosolute term already in table, PMF and B₂; never with `contact`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<CosoluteContact>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,10 +154,11 @@ pub fn scan_entries(scan: &ScanArchive) -> Result<Vec<Entry<'static>>> {
         b2: scan.virial.b2(),
         sigma: scan.virial.sigma(),
         b2_ref: scan.virial.reference(),
-        contact: scan.contact.as_ref().map(|c| ContactJson {
+        contact: scan.contact.areas().map(|c| ContactJson {
             settings: c.settings().clone(),
             reach: c.reach(),
         }),
+        applied: scan.contact.applied(),
     };
     let mut entries = vec![
         Entry::json(
@@ -176,7 +180,7 @@ pub fn scan_entries(scan: &ScanArchive) -> Result<Vec<Entry<'static>>> {
             "Atom kinds and pair potentials of the scan",
         ),
     ];
-    if let Some(contact) = &scan.contact {
+    if let Some(contact) = scan.contact.areas() {
         entries.push(
             Entry::new(
                 CONTACT,
@@ -197,14 +201,25 @@ pub fn read_scan(zip: &mut Reader) -> Result<ScanArchive> {
         .with_reference(json.b2_ref)
         .homo_dimer(json.settings.homo_dimer);
     let table = Table6DAdaptive::from_bytes(&zip.bytes(TABLE)?)?;
-    let contact = match json.contact {
-        Some(c) => Some(ContactTable::restore(
+    let contact = match (json.contact, json.applied) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("scan has both contact areas and a contact term already applied")
+        }
+        (Some(c), None) => ScanContact::Areas(Box::new(ContactTable::restore(
             c.settings,
             c.reach,
             &zip.bytes(CONTACT)?,
             &table,
-        )?),
-        None => None,
+        )?)),
+        (None, Some(cosolute)) => {
+            // Else the scan would refuse every term while including none.
+            ensure!(
+                cosolute.is_active(),
+                "scan has an inactive contact term marked applied"
+            );
+            ScanContact::Applied(cosolute)
+        }
+        (None, None) => ScanContact::None,
     };
     let scan = ScanArchive {
         table,
