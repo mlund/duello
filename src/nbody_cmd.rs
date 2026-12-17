@@ -244,12 +244,9 @@ fn check_outputs(args: &ExpandArgs, topology: &Path) -> Result<()> {
         args.output.extension().is_some_and(|e| e == "xtc"),
         "output must end in .xtc"
     );
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
     ensure!(
-        !same(&args.output, &args.trajectory) && !same(topology, &args.trajectory),
+        !crate::same_file(&args.output, &args.trajectory)
+            && !crate::same_file(topology, &args.trajectory),
         "output would overwrite the input trajectory"
     );
     Ok(())

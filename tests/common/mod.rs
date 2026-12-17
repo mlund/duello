@@ -37,6 +37,13 @@ pub fn run(cmd: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Runs to failure; its stderr.
+pub fn fails(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "duello should have failed");
+    String::from_utf8(out.stderr).unwrap()
+}
+
 /// Gzip-compressed text, decoded.
 pub fn gunzip(bytes: &[u8]) -> String {
     use std::io::Read;
