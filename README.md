@@ -312,7 +312,7 @@ production sweeps. The copies are independent runs, which the error columns comp
 | `--translation`, `--rotation` | 3 Å, 0.2 rad | Starting move steps                                   |
 | `--fixed-steps`        | --             | Keep the move steps instead of tuning them                  |
 | `--msa-diameter`, `--msa-debye-length` | from the scan | Charged-sphere (MSA) reference for `S_HSY`     |
-| `--contact-epsilon`, `--contact-molarity` | -- | [Cosolute term](#cosolute-contact-term) ε (kJ·mol⁻¹·Å⁻²·M⁻¹) and _C₃_ (mol/L); needs a scan made with `--contact` |
+| `--contact-epsilon`, `--contact-molarity` | the session's | [Cosolute term](#cosolute-contact-term) ε (kJ·mol⁻¹·Å⁻²·M⁻¹) and _C₃_ (mol/L); needs a scan made with `--contact` |
 | `--seed`               | 1              | Random seed                                                 |
 | `-o, --output`         | nbody          | Output prefix                                               |
 
@@ -378,24 +378,25 @@ Given structures, each mode's dimer also gets its infinite-dilution diffusion: `
 
 > **Note:** This subcommand is experimental. Output format and methods may change in future releases.
 
-Estimates the normalized rotational diffusion coefficient _D_r / D_r^0_ from a previously saved 6D energy table, without re-scanning. Two methods are used:
+Estimates the normalized rotational diffusion coefficient _D_r / D_r^0_ from a saved scan (`.duello.zip`) or 6D energy table, without re-scanning. Two methods are used:
 
 1. **Zwanzig formula** -- transport coefficient from energy landscape roughness
 2. **Spectral gap** -- slowest relaxation rate from sparse Lanczos eigendecomposition
 
 ```sh
-duello diffusion table.bin.gz \
-    -T 300 \
-    -o diffusion.csv \
-    -j 4
+duello diffusion scan.duello.zip -o diffusion.csv -j 4
+duello diffusion scan.duello.zip --contact-epsilon 0.05 --contact-molarity 1  # with a cosolute term
+duello diffusion table.bin.gz -T 300
 ```
 
-The temperature can differ from the scan temperature since energies are stored in absolute units (kJ/mol).
+A scan is analysed at its own temperature, as its screening and contact term were made for it, and with its session's cosolute term unless the flags give another.
+A plain table stores bare energies (kJ/mol), so `-T` may differ from the scan's.
 
 | Flag            | Default          | Description                              |
 |-----------------|------------------|------------------------------------------|
-| `<TABLE>`       | (required)       | Path to 6D binary table (.bin or .bin.gz)|
-| `-T`            | 298.15           | Temperature (K)                          |
+| `<TABLE>`       | (required)       | Scan (.duello.zip) or 6D table (.bin, .bin.gz)|
+| `-T`            | scan's, else 298.15 | Temperature (K)                       |
+| `--contact-epsilon`, `--contact-molarity` | session's | Cosolute contact term (scans only) |
 | `-o`            | diffusion.csv    | Output CSV                               |
 | `-j`            | 0 (all cores)    | Thread count (fewer = less memory)       |
 | `--cmin/--cmax` | --               | Concentration scan range (mol/L)         |
@@ -538,8 +539,8 @@ both proteins. Because $A$ depends on geometry alone,
 `duello scan --contact` tabulates it once, in a second pass after the energy scan. The pass runs
 on the GPU when one is available, in the browser too, and otherwise on the CPU.
 [duello-web](https://mlund.github.io/duello-web/) then recomputes $w(R)$, $B_2$ and $K_d$ as
-$\varepsilon$ and $C_3$ change, so both can be fitted to experiment. `duello nbody` takes fixed
-values, which also apply to `--dynamic` runs.
+$\varepsilon$ and $C_3$ change, so both can be fitted to experiment. `duello export`, `diffusion`, `modes`
+and `nbody` (also `--dynamic`) take fixed values: the flags', else those saved in the session.
 
 Two approximations keep the second pass short:
 

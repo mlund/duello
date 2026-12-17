@@ -351,7 +351,7 @@ fn the_gzipped_table_is_stored_and_text_is_deflated() {
 }
 
 fn entry_text(zip: &[u8], path: &str) -> String {
-    let mut reader = super::zipio::Reader::new(zip).unwrap();
+    let mut reader = super::zipio::Reader::from_source(std::io::Cursor::new(zip)).unwrap();
     reader.text(path).unwrap()
 }
 
@@ -560,7 +560,7 @@ fn a_run_with_mismatched_curve_lengths_is_refused() {
 }
 
 fn entry_json(zip: &[u8], path: &str) -> serde_json::Value {
-    let mut reader = super::zipio::Reader::new(zip).unwrap();
+    let mut reader = super::zipio::Reader::from_source(std::io::Cursor::new(zip)).unwrap();
     reader.json(path).unwrap()
 }
 
@@ -927,4 +927,21 @@ fn a_run_cosolute_on_an_applied_scan_is_saved_off() {
     let run = restored.session.run.unwrap();
     assert!(!run.contact.is_active(), "{:?}", run.contact);
     assert_eq!(restored.session.structures, bundle.session.structures);
+}
+
+// A corrupt run proves it is skipped.
+#[test]
+fn the_scan_alone_is_read_without_the_many_body_parts() {
+    let zip = full().to_zip(&Extracts::default()).unwrap();
+    let zip = with_entry_replaced(&zip, canonical::RUN, b"not json");
+    assert!(Bundle::from_zip(&zip).is_err());
+    let (saved, scan) = Bundle::scan_from(std::io::Cursor::new(zip)).unwrap();
+    assert_same_scan(&scan.unwrap(), &steric_archive());
+    assert_eq!(saved.scanned, session().scanned);
+}
+
+#[test]
+fn the_scan_reader_refuses_the_old_format() {
+    let err = Bundle::scan_from(std::io::Cursor::new(b"DUELLO-SCAN\0rest".to_vec())).unwrap_err();
+    assert!(err.to_string().contains("older duello format"), "{err}");
 }

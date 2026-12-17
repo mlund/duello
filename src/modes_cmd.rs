@@ -48,10 +48,8 @@ pub fn run_modes(args: &ModesArgs) -> Result<()> {
     let spec = ModeSpec {
         rmsd: args.rmsd,
         max_modes: args.modes,
-        // As given, else as the session showed it.
-        cosolute: args.contact.or(bundle.session.contact)?,
+        cosolute: args.contact.resolve(scan, bundle.session.contact)?,
     };
-    scan.log_cosolute(spec.cosolute);
     let atoms = all_atoms(args, &bundle, scan)?;
     let mut export = ModeExport::new(scan, spec, atoms.clone())?;
     let diffusion = dimer_diffusion(scan, &export.modes, atoms);

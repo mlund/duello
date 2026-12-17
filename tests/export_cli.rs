@@ -3,33 +3,14 @@
 
 mod common;
 
-use common::{duello, fails, run, workdir};
-use duello::archive::ScanArchive;
-use duello::bundle::Bundle;
+use common::{bundle, duello, fails, fixture, load, logs, run, session_with, workdir, CONTACT};
 use duello::contact::CosoluteContact;
 use duello::Table6DAdaptive;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-const CONTACT: [&str; 4] = ["--contact-epsilon", "0.05", "--contact-molarity", "1"];
 
 fn cosolute() -> CosoluteContact {
     CosoluteContact::new(0.05, 1.0).unwrap()
-}
-
-/// A cppm homodimer scan with contact areas, or without them.
-fn fixture(case: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/scan")
-        .join(case)
-        .join("scan.duello.zip")
-}
-
-fn load(path: &Path) -> ScanArchive {
-    Bundle::from_zip(&std::fs::read(path).unwrap())
-        .unwrap()
-        .scan
-        .unwrap()
 }
 
 fn bytes(table: &Table6DAdaptive<f32>) -> Vec<u8> {
@@ -74,6 +55,146 @@ fn export_without_contact_writes_the_stored_table() {
     run(export(&dir, &fixture("contact")).args(["--table", "table.bin.gz"]));
     let table = Table6DAdaptive::<f32>::load(dir.join("table.bin.gz")).unwrap();
     assert!(bytes(&table) == bytes(&load(&fixture("contact")).table));
+}
+
+// Without flags, export bakes in the session's saved term, as the session
+// showed it, and says so.
+#[test]
+fn export_without_flags_applies_the_session_term() {
+    let dir = workdir("export_session_term");
+    let session = session_with(&dir, &fixture("contact"), |b| {
+        b.session.contact = cosolute()
+    });
+    let log = logs(export(&dir, &session).args(["--table", "saved.bin.gz"]));
+    assert!(log.contains("saved in the session"), "{log}");
+    run(export(&dir, &fixture("contact"))
+        .args(CONTACT)
+        .args(["--table", "flags.bin.gz"]));
+    let saved = Table6DAdaptive::<f32>::load(dir.join("saved.bin.gz")).unwrap();
+    let flags = Table6DAdaptive::<f32>::load(dir.join("flags.bin.gz")).unwrap();
+    assert!(
+        bytes(&saved) == bytes(&flags),
+        "the saved term was not applied"
+    );
+}
+
+// Flags replace a saved term rather than add to it, and the log says so.
+#[test]
+fn flags_replace_the_session_term() {
+    let dir = workdir("export_flags_replace");
+    let session = session_with(&dir, &fixture("contact"), |b| {
+        b.session.contact = cosolute()
+    });
+    let other = ["--contact-epsilon", "0.1", "--contact-molarity", "0.5"];
+    let log = logs(
+        export(&dir, &session)
+            .args(other)
+            .args(["--table", "s.bin.gz"]),
+    );
+    assert!(
+        log.contains("replaces the term saved in the session"),
+        "{log}"
+    );
+    assert!(
+        log.contains("ε = 0.05"),
+        "the replaced term is not named: {log}"
+    );
+    run(export(&dir, &fixture("contact"))
+        .args(other)
+        .args(["--table", "f.bin.gz"]));
+    let replaced = Table6DAdaptive::<f32>::load(dir.join("s.bin.gz")).unwrap();
+    let flags = Table6DAdaptive::<f32>::load(dir.join("f.bin.gz")).unwrap();
+    assert!(
+        bytes(&replaced) == bytes(&flags),
+        "the saved term leaked in"
+    );
+}
+
+// Flags that switch a saved term off leave the exported session nothing
+// to add later, as the table written alongside has none.
+#[test]
+fn switching_the_saved_term_off_is_kept_in_the_exported_session() {
+    let dir = workdir("export_switch_off");
+    let session = session_with(&dir, &fixture("contact"), |b| {
+        b.session.contact = cosolute()
+    });
+    let off = ["--contact-epsilon", "0", "--contact-molarity", "1"];
+    run(export(&dir, &session)
+        .args(off)
+        .args(["-o", "out.duello.zip"]));
+    assert!(!bundle(&dir.join("out.duello.zip"))
+        .session
+        .contact
+        .is_active());
+}
+
+// A saved term the scan cannot take is skipped, not an error: the user
+// asked for none.
+#[test]
+fn a_saved_term_without_contact_areas_is_skipped() {
+    let dir = workdir("export_saved_no_areas");
+    let session = session_with(&dir, &fixture("homo"), |b| b.session.contact = cosolute());
+    let log = logs(export(&dir, &session).args(["--table", "t.bin.gz"]));
+    assert!(log.contains("no contact areas"), "{log}");
+    let table = Table6DAdaptive::<f32>::load(dir.join("t.bin.gz")).unwrap();
+    assert!(bytes(&table) == bytes(&load(&fixture("homo")).table));
+}
+
+// Invariant I2 for a saved term: a hand-edited session cannot add it twice.
+#[test]
+fn a_saved_term_on_an_exported_scan_is_not_added_again() {
+    let dir = workdir("export_saved_applied");
+    run(export(&dir, &fixture("contact")).args(CONTACT).args([
+        "-o",
+        "merged.duello.zip",
+        "--table",
+        "merged.bin.gz",
+    ]));
+    let edited = dir.join("edited.duello.zip");
+    std::fs::write(
+        &edited,
+        with_active_saved_term(&dir.join("merged.duello.zip")),
+    )
+    .unwrap();
+    let log = logs(export(&dir, &edited).args(["--table", "again.bin.gz"]));
+    assert!(log.contains("already includes"), "{log}");
+    let again = Table6DAdaptive::<f32>::load(dir.join("again.bin.gz")).unwrap();
+    let merged = Table6DAdaptive::<f32>::load(dir.join("merged.bin.gz")).unwrap();
+    assert!(bytes(&again) == bytes(&merged), "the term was added twice");
+}
+
+/// The session's zip with its saved cosolute switched on in session.json,
+/// which the bundle writer never does for an exported scan.
+fn with_active_saved_term(path: &Path) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut source = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut file = source.by_index(i).unwrap();
+        let name = file.name().unwrap().to_string();
+        let mut text = Vec::new();
+        file.read_to_end(&mut text).unwrap();
+        if name == "session.json" {
+            text = switched_on(&text);
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&text).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// session.json with its saved cosolute's ε set to 0.05.
+fn switched_on(json: &[u8]) -> Vec<u8> {
+    let mut session: serde_json::Value = serde_json::from_slice(json).unwrap();
+    let contact = session["contact"].as_object_mut().unwrap();
+    let epsilon = contact
+        .keys()
+        .find(|k| k.starts_with("epsilon"))
+        .unwrap()
+        .clone();
+    contact[&epsilon] = 0.05.into();
+    serde_json::to_vec(&session).unwrap()
 }
 
 // Invariant I2 (issue test 3): an exported scan takes no second term.
@@ -149,6 +270,11 @@ fn nbody(dir: &Path, scan: &Path, extra: &[&str], output: &str) -> Command {
 /// The CSV data rows of an `nbody` run.
 fn nbody_rows(dir: &Path, scan: &Path, extra: &[&str], output: &str) -> String {
     run(&mut nbody(dir, scan, extra, output));
+    csv_rows(dir, output)
+}
+
+/// An nbody report's data rows, without its `#` header.
+fn csv_rows(dir: &Path, output: &str) -> String {
     let csv = std::fs::read_to_string(dir.join(format!("{output}.csv"))).unwrap();
     csv.lines()
         .filter(|l| !l.starts_with('#'))
@@ -172,6 +298,25 @@ fn nbody_on_exported_scan_matches_runtime_merge() {
     let merged = Path::new("merged.duello.zip");
     let error = fails(&mut nbody(&dir, merged, &CONTACT, "twice"));
     assert!(error.contains("already applied"), "{error}");
+}
+
+// nbody resolves the term as export does: the session's, logged once,
+// unless flags give another.
+#[test]
+fn nbody_applies_the_session_term() {
+    let dir = workdir("nbody_session_term");
+    let session = session_with(&dir, &fixture("contact"), |b| {
+        b.session.contact = cosolute()
+    });
+    let log = logs(&mut nbody(&dir, &session, &[], "saved"));
+    assert!(log.contains("saved in the session"), "{log}");
+    assert_eq!(
+        log.matches("Contacts can occur").count(),
+        1,
+        "logged twice: {log}"
+    );
+    let flags = nbody_rows(&dir, &fixture("contact"), &CONTACT, "flags");
+    assert_eq!(csv_rows(&dir, "saved"), flags);
 }
 
 // Invariant I9 through a hard link, which path canonicalisation misses.
@@ -198,7 +343,7 @@ fn export_refuses_a_hard_link_to_its_input() {
 fn export_keeps_the_session_inputs() {
     use duello::archive::StructureFile;
     let dir = workdir("export_session");
-    let mut bundle = Bundle::from_zip(&std::fs::read(fixture("contact")).unwrap()).unwrap();
+    let mut bundle = bundle(&fixture("contact"));
     bundle.session.structures = vec![StructureFile {
         name: "a.pdb".into(),
         contents: b"END\n".to_vec(),
@@ -213,7 +358,7 @@ fn export_keeps_the_session_inputs() {
     run(export(&dir, Path::new("web.duello.zip"))
         .args(CONTACT)
         .args(["-o", "merged.duello.zip"]));
-    let merged = Bundle::from_zip(&std::fs::read(dir.join("merged.duello.zip")).unwrap()).unwrap();
+    let merged = common::bundle(&dir.join("merged.duello.zip"));
     assert_eq!(merged.session.structures, bundle.session.structures);
     assert_eq!(merged.session.scanned, Some([0, 0]));
 }

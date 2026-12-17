@@ -117,8 +117,11 @@ pub fn run_nbody(args: &NBodyArgs) -> Result<()> {
     let archive = bundle
         .scan
         .with_context(|| format!("{} holds no scan", args.scan.display()))?;
-    let spec = spec(args)?;
-    let contact = spec.contact;
+    let contact = args.contact.resolve(&archive, bundle.session.contact)?;
+    let spec = RunSpec {
+        contact,
+        ..spec(args)?
+    };
     let mut run = NBodyRun::start(&archive, spec)?;
     if args.dynamic.enabled() {
         let session = &bundle.session;
@@ -161,7 +164,6 @@ fn spec(args: &NBodyArgs) -> Result<RunSpec> {
         diameter: args.msa_diameter,
         debye_length: args.msa_debye_length,
     };
-    spec.contact = args.contact.or(spec.contact)?;
     spec.radiation = radiation(args)?;
     Ok(spec)
 }

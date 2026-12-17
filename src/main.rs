@@ -19,7 +19,7 @@ mod nbody_cmd;
 mod scan_input;
 mod scan_outputs;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use cgkitten::{residue::PkaOverrides, CgSystem};
 use clap::{Parser, Subcommand};
 use duello::{
@@ -36,7 +36,11 @@ use faunus::interatomic::twobody::GridType;
 use faunus::topology::FindByName;
 use itertools::Itertools;
 use std::process::ExitCode;
-use std::{fs::File, io::Write, path::PathBuf};
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
 extern crate pretty_env_logger;
 #[macro_use]
 extern crate log;
@@ -393,11 +397,15 @@ enum Commands {
 
     /// Estimate rotational diffusion from a saved 6D energy table
     Diffusion {
-        /// Path to saved Table6DAdaptive (.bin or .bin.gz)
+        /// Session (.duello.zip) with a two-body scan, whose saved cosolute
+        /// term applies unless the contact flags give another; or a saved
+        /// Table6DAdaptive (.bin or .bin.gz)
         table: PathBuf,
-        /// Temperature in K
-        #[arg(short = 'T', long, default_value = "298.15")]
-        temperature: f64,
+        /// Temperature in K; a session's is the scan's, else 298.15
+        #[arg(short = 'T', long)]
+        temperature: Option<f64>,
+        #[command(flatten)]
+        contact: contact_args::ContactArgs,
         /// Output CSV file for diffusion results
         #[arg(short = 'o', long, default_value = "diffusion.csv")]
         output: PathBuf,
@@ -408,7 +416,11 @@ enum Commands {
         #[arg(long)]
         cmax: Option<f64>,
         /// Number of concentration points
-        #[arg(long, default_value = "20")]
+        #[arg(
+            long,
+            default_value = "20",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
         cn: usize,
         /// Output CSV for cell-model D(c) results
         #[arg(long, default_value = "cell_diffusion.csv")]
@@ -450,6 +462,47 @@ pub(crate) fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Before any write: no output is the input, and no two share a path, as
+/// the last would silently replace the others.
+pub(crate) fn check_outputs<'a>(
+    input: &Path,
+    outputs: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for path in outputs {
+        ensure!(
+            !same_file(input, path),
+            "{} would overwrite the input; choose another path",
+            path.display()
+        );
+        ensure!(
+            seen.insert(destination(path)?),
+            "two outputs share the same path, {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Where `path` writes, so spellings of one file compare equal even
+/// before it exists.
+fn destination(path: &Path) -> Result<PathBuf> {
+    if let Ok(existing) = path.canonicalize() {
+        return Ok(existing);
+    }
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} is not a file path", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("no directory {}", parent.display()))?;
+    Ok(parent.join(name))
 }
 
 /// Mirrors faunus `--check`, so scripts can validate inputs cheaply.
@@ -752,6 +805,7 @@ fn do_diffusion(cmd: &Commands) -> Result<()> {
     let Commands::Diffusion {
         table: table_path,
         temperature,
+        contact,
         output,
         cmin,
         cmax,
@@ -763,6 +817,11 @@ fn do_diffusion(cmd: &Commands) -> Result<()> {
     else {
         bail!("expected Diffusion command");
     };
+    let cell_range = cmin.zip(*cmax);
+    if export_matrices.is_none() {
+        let csvs = [Some(output), cell_range.and(Some(cell_output))];
+        check_outputs(table_path, csvs.into_iter().flatten())?;
+    }
 
     if *threads > 0 {
         rayon::ThreadPoolBuilder::new()
@@ -771,10 +830,7 @@ fn do_diffusion(cmd: &Commands) -> Result<()> {
             .ok();
     }
 
-    info!("Loading table from {}", table_path.display());
-    let table = icotable::Table6DAdaptive::<f32>::load(table_path)?;
-
-    let temp = *temperature;
+    let (table, temp) = scan_input::load_table(table_path, *temperature, contact)?;
 
     let beta = 1.0 / duello::thermal_energy(temp);
     info!(
@@ -866,7 +922,7 @@ fn do_diffusion(cmd: &Commands) -> Result<()> {
     info!("Wrote {} R-slices to {}", results.len(), output.display());
 
     // Cell-model concentration scan
-    if let (Some(cmin), Some(cmax)) = (cmin, cmax) {
+    if let Some((cmin, cmax)) = cell_range {
         let dc = (cmax - cmin) / (*cn - 1).max(1) as f64;
         let molarities: Vec<f64> = (0..*cn).map(|i| cmin + i as f64 * dc).collect();
         let cell_results = duello::diffusion::cell_model_scan(&results, &molarities);
