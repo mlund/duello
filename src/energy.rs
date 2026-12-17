@@ -12,26 +12,20 @@
 // See the license for the specific language governing permissions and
 // limitations under the license.
 
+mod polarization;
+
 use crate::structure::Structure;
 use crate::Vector3;
+use faunus::energy::{NonbondedMatrix, PairPot, SquareMatrix};
 use faunus::interatomic::coulomb::permittivity::ConstantPermittivity;
-use faunus::interatomic::coulomb::{DebyeLength as _, Medium};
-use faunus::interatomic::twobody::{IsotropicTwobodyEnergy, SplineConfig, SplinedPotential};
+use faunus::interatomic::coulomb::{DebyeLength as _, Medium, Temperature as _};
+use faunus::interatomic::twobody::{
+    Combined, IsotropicTwobodyEnergy, SplineConfig, SplinedPotential,
+};
 use faunus::interatomic::Cutoff;
-use faunus::topology::CustomProperty;
-use faunus::{energy::NonbondedMatrix, topology::AtomKind};
-
-/// Get excess polarizability (Å³) from the custom "alpha" property of an atom kind.
-fn get_alpha(atom: &AtomKind) -> f64 {
-    atom.get_property("alpha").map_or(0.0, |v| {
-        f64::try_from(v).expect("Failed to convert alpha to f64")
-    })
-}
-
-/// Check if an atom pair requires ion-induced dipole interaction.
-fn needs_polarization(alpha1: f64, charge1: f64, alpha2: f64, charge2: f64) -> bool {
-    (alpha1 * charge2).abs() > 1e-6 || (alpha2 * charge1).abs() > 1e-6
-}
+use faunus::topology::AtomKind;
+use polarization::InducedDipole;
+use std::sync::Arc;
 
 /// Coulomb parameters for analytical evaluation in GPU/SIMD backends.
 ///
@@ -91,44 +85,95 @@ impl CoulombParams {
     }
 }
 
-/// Extract Coulomb prefactors for analytical evaluation.
-///
-/// Returns `None` if any pair requires ion-induced dipole interaction (IonIonPolar),
-/// whose energy formula is too complex for the simple `prefactor * exp(-κr) / r`
-/// analytical path.
-pub fn extract_coulomb_params(
-    atomkinds: &[AtomKind],
-    permittivity: ConstantPermittivity,
-    kappa: Option<f64>,
-) -> Option<CoulombParams> {
+/// Coulomb prefactors for analytical evaluation, `to_kjmol·q_i·q_j` per pair.
+/// Polarizability doesn't enter: its term lives in the short-range pairs.
+fn coulomb_params(atomkinds: &[AtomKind], to_kjmol: f64, kappa: Option<f64>) -> CoulombParams {
     let n_types = atomkinds.len();
-    let eps_r = f64::from(permittivity);
-    let to_kjmol = faunus::interatomic::ELECTRIC_PREFACTOR / eps_r;
-
-    let alphas: Vec<f64> = atomkinds.iter().map(get_alpha).collect();
-    let charges: Vec<f64> = atomkinds.iter().map(AtomKind::charge).collect();
-
-    let mut prefactors = vec![0.0f32; n_types * n_types];
-    for i in 0..n_types {
-        for j in 0..n_types {
-            if needs_polarization(alphas[i], charges[i], alphas[j], charges[j]) {
-                log::warn!(
-                    "Ion-induced dipole detected for pair ({i}, {j}); \
-                     analytical Coulomb not supported"
-                );
-                return None;
-            }
-            prefactors[i * n_types + j] = (to_kjmol * charges[i] * charges[j]) as f32;
-        }
-    }
-
-    let params = CoulombParams {
+    let prefactors = itertools::iproduct!(atomkinds, atomkinds)
+        .map(|(a, b)| (to_kjmol * a.charge() * b.charge()) as f32)
+        .collect();
+    CoulombParams {
         prefactors,
         kappa: kappa.unwrap_or(0.0) as f32,
         ..CoulombParams::zero(n_types)
+    }
+}
+
+/// A pair's short-range energy: the topology's term plus ion–induced dipole.
+type ShortRangePair = Combined<PairPot, InducedDipole>;
+
+/// Short-range pairs by atom kind. Every evaluation path reads this one table,
+/// so splines and the exact reference can't disagree on the model.
+type PairTable = SquareMatrix<ShortRangePair>;
+
+/// Each pair's polarization, cut and shifted at the pair's own range.
+fn induced_dipoles(
+    nonbonded: &NonbondedMatrix,
+    atomkinds: &[AtomKind],
+    alphas: &[f64],
+    (to_kjmol, kappa): (f64, f64),
+) -> SquareMatrix<InducedDipole> {
+    let source = nonbonded.get_potentials();
+    SquareMatrix::from_fn(source.order(), |i, j| {
+        let charges = (atomkinds[i].charge(), atomkinds[j].charge());
+        let alphas = (alphas[i], alphas[j]);
+        InducedDipole::new(to_kjmol, charges, alphas, kappa, source[(i, j)].cutoff())
+    })
+}
+
+/// Adds each pair's polarization to its short-range term.
+fn pair_table(nonbonded: &NonbondedMatrix, dipoles: &SquareMatrix<InducedDipole>) -> PairTable {
+    let source = nonbonded.get_potentials();
+    SquareMatrix::from_fn(source.order(), |i, j| {
+        Combined::new(source[(i, j)].clone(), dipoles[(i, j)].clone())
+    })
+}
+
+/// Largest |u_pol(r_c)| (kT) a pair's cutoff may drop: the shift spreads it
+/// over the whole range, so a short cutoff would quietly weaken α.
+const POLARIZATION_CUT_BUDGET: f64 = 0.02;
+
+/// A pair whose cutoff drops more polarization than the budget allows.
+#[derive(Clone, Debug)]
+struct CutRefusal {
+    kinds: (usize, usize),
+    message: String,
+}
+
+/// Pairs whose cutoff can't hold their polarization to the budget, `kt` in
+/// kJ/mol; each message names the pair and the shortest cutoff that would do.
+/// Collected, not refused: only pairs a calculation evaluates matter.
+fn cut_refusals(
+    dipoles: &SquareMatrix<InducedDipole>,
+    atomkinds: &[AtomKind],
+    kt: f64,
+) -> Vec<CutRefusal> {
+    let budget = POLARIZATION_CUT_BUDGET * kt;
+    itertools::iproduct!(0..dipoles.order(), 0..dipoles.order())
+        .filter(|&kinds| dipoles[kinds].cut_part() > budget)
+        .map(|(i, j)| {
+            let names = (atomkinds[i].name(), atomkinds[j].name());
+            CutRefusal {
+                kinds: (i, j),
+                message: cut_message(&dipoles[(i, j)], names, budget, kt),
+            }
+        })
+        .collect()
+}
+
+fn cut_message(dipole: &InducedDipole, names: (&str, &str), budget: f64, kt: f64) -> String {
+    let lost = match dipole.cutoff() {
+        0.0 => "has no short-range term to cut its custom alpha polarization at".to_owned(),
+        cutoff => format!(
+            "its cutoff ({cutoff:.1} Å) would cut {:.3} kT off the custom alpha \
+             polarization (budget {POLARIZATION_CUT_BUDGET} kT)",
+            dipole.cut_part() / kt
+        ),
     };
-    debug_assert_eq!(params.prefactors.len(), n_types * n_types);
-    Some(params)
+    format!(
+        "pair {names:?} {lost}; give it a short-range cutoff of at least {:.1} Å",
+        dipole.shortest_cutoff(budget)
+    )
 }
 
 /// Energy (kJ/mol) of a pose with a pair closer than its table start, where
@@ -147,21 +192,16 @@ pub struct SplinedPotentials {
 }
 
 impl SplinedPotentials {
-    /// Spline potentials from `NonbondedMatrix`, treating entries opaquely
+    /// Spline every short-range pair, treating entries opaquely
     /// via [`IsotropicTwobodyEnergy`].
-    fn from_nonbonded(nonbonded: &NonbondedMatrix, config: SplineConfig) -> anyhow::Result<Self> {
-        let source = nonbonded.get_potentials();
-        let n_types = source.order();
-        let mut potentials = Vec::with_capacity(n_types * n_types);
-        for i in 0..n_types {
-            for j in 0..n_types {
-                potentials.push(SplinedPotential::new(&source[(i, j)], config.clone())?);
-            }
-        }
-        debug_assert_eq!(potentials.len(), n_types * n_types);
+    fn from_pairs(table: &PairTable, config: SplineConfig) -> anyhow::Result<Self> {
+        let potentials = table
+            .iter()
+            .map(|pair| SplinedPotential::new(pair, config.clone()))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             potentials,
-            n_types,
+            n_types: table.order(),
         })
     }
 
@@ -222,8 +262,11 @@ impl SplinedPotentials {
 /// exact potential, or analytical formula.
 #[derive(Clone)]
 pub struct PairMatrix {
-    nonbonded: NonbondedMatrix,
+    /// Shared: scans clone the matrix per worker.
+    pairs: Arc<PairTable>,
     coulomb_params: CoulombParams,
+    /// Empty unless a kind has `custom: {alpha}`.
+    cut_refusals: Arc<[CutRefusal]>,
 }
 
 impl PairMatrix {
@@ -231,31 +274,52 @@ impl PairMatrix {
     ///
     /// Fails unless every pair is short-ranged only: duello adds electrostatics
     /// from the medium itself, and each pair's own range sizes its spline.
-    /// If ion-induced dipole interactions are detected, Coulomb is set to zero
-    /// with a warning (polarization not supported in the split-path design).
+    /// A kind's `custom: {alpha}` (Å³) adds the ion–induced dipole term to its
+    /// short-range pairs, cut and shifted at their range; Coulomb is unaffected.
+    /// A cutoff too short for it is refused by [`Self::check_polarization_cut`].
     pub fn new(
         nonbonded: NonbondedMatrix,
         atomkinds: &[AtomKind],
         medium: &Medium,
     ) -> anyhow::Result<Self> {
         validate_pairs(&nonbonded, atomkinds)?;
+        let alphas = polarization::polarizabilities(atomkinds)?;
         // κ = 1/λ_D where λ_D is the Debye screening length from the electrolyte
         let kappa = medium.debye_length().map(|dl| 1.0 / dl);
-        let coulomb_params = extract_coulomb_params(atomkinds, medium.permittivity().into(), kappa)
-            .unwrap_or_else(|| {
-                log::warn!("Ion-induced dipole detected; Coulomb contribution will be zero");
-                CoulombParams::zero(atomkinds.len())
-            });
+        let permittivity: ConstantPermittivity = medium.permittivity().into();
+        let to_kjmol = faunus::interatomic::ELECTRIC_PREFACTOR / f64::from(permittivity);
+        let electrostatics = (to_kjmol, kappa.unwrap_or(0.0));
+        let dipoles = induced_dipoles(&nonbonded, atomkinds, &alphas, electrostatics);
+        let kt = crate::thermal_energy(medium.temperature());
         Ok(Self {
-            nonbonded,
-            coulomb_params,
+            pairs: Arc::new(pair_table(&nonbonded, &dipoles)),
+            coulomb_params: coulomb_params(atomkinds, to_kjmol, kappa),
+            cut_refusals: cut_refusals(&dipoles, atomkinds, kt).into(),
         })
+    }
+
+    /// Refuses `a`–`b` if a pair between them would have its cutoff drop more
+    /// than 0.02 kT of `custom: {alpha}` polarization. Only evaluated pairs
+    /// count, so unused kinds in a shared topology can't block a scan.
+    ///
+    /// # Errors
+    /// Names the pair and the shortest cutoff that fits the budget.
+    pub fn check_polarization_cut(&self, a: &Structure, b: &Structure) -> anyhow::Result<()> {
+        let (a, b) = (a.unique_atom_types(), b.unique_atom_types());
+        match self
+            .cut_refusals
+            .iter()
+            .find(|r| a.contains(&r.kinds.0) && b.contains(&r.kinds.1))
+        {
+            Some(refusal) => anyhow::bail!("{}", refusal.message),
+            None => Ok(()),
+        }
     }
 
     /// Sum energy between two structures (kJ/mol): SR + analytical Coulomb.
     /// A pair inside its `lower_cutoff` makes it an overlap ([`OVERLAP_ENERGY`]).
     pub fn sum_energy(&self, a: &Structure, b: &Structure) -> f64 {
-        let sr = compute_pairwise_energy(a, b, self.nonbonded.get_potentials());
+        let sr = compute_pairwise_energy(a, b, self.pairs.as_ref());
         let coulomb = pairwise_analytical_coulomb(a, b, &self.coulomb_params);
         let energy = sr.pose_energy(coulomb);
         trace!("molecule-molecule energy: {energy:.2} kJ/mol");
@@ -264,7 +328,7 @@ impl PairMatrix {
 
     /// Sum energy between all atoms in a structure and a single test atom (kJ/mol).
     pub fn energy_with_atom(&self, structure: &Structure, atom_id: usize, pos: &Vector3) -> f64 {
-        let sr = single_atom_energy(structure, atom_id, pos, self.nonbonded.get_potentials());
+        let sr = single_atom_energy(structure, atom_id, pos, self.pairs.as_ref());
         let coulomb = single_atom_analytical_coulomb(structure, atom_id, pos, &self.coulomb_params);
         sr.pose_energy(coulomb)
     }
@@ -278,7 +342,7 @@ impl PairMatrix {
             shift_energy: false,
             ..config
         };
-        SplinedPotentials::from_nonbonded(&self.nonbonded, config)
+        SplinedPotentials::from_pairs(&self.pairs, config)
     }
 
     /// Truncate Yukawa at `cutoff` (Å), shifted to vanish there, as a cutoff MC
@@ -293,7 +357,7 @@ impl PairMatrix {
     /// Mass-centre separation (Å) at and beyond which `a` and `b` don't interact:
     /// the longest pair range plus both radii. ∞ while Yukawa is untruncated.
     pub fn reach(&self, a: &Structure, b: &Structure) -> f64 {
-        let pairs = self.nonbonded.get_potentials();
+        let pairs = self.pairs.as_ref();
         let short_range = itertools::iproduct!(a.unique_atom_types(), b.unique_atom_types())
             .map(|(i, j)| pairs[(i, j)].cutoff())
             .fold(0.0, f64::max);
@@ -445,11 +509,26 @@ mod tests {
 
     /// Two bead kinds, A (σ = 4) and B (σ = 6), whose every pair is `terms`.
     fn pair_matrix(terms: &str) -> anyhow::Result<PairMatrix> {
+        pair_matrix_with(terms, "")
+    }
+
+    /// As [`pair_matrix`], with `extra` (e.g. `custom: {alpha: 40.0}`) added to A.
+    fn pair_matrix_with(terms: &str, extra: &str) -> anyhow::Result<PairMatrix> {
+        nonbonded_matrix(&format!("default: [{terms}]"), extra)
+    }
+
+    /// Kinds A and B with `pairs` as the `!Nonbonded` body, `extra` added to A.
+    fn nonbonded_matrix(pairs: &str, extra: &str) -> anyhow::Result<PairMatrix> {
+        let extra = if extra.is_empty() {
+            String::new()
+        } else {
+            format!(", {extra}")
+        };
         let yaml = format!(
             "atoms:\n  \
-             - {{name: A, mass: 1.0, charge: 1.0, σ: 4.0, ε: 1.0, hydrophobicity: !Lambda 0.5}}\n  \
+             - {{name: A, mass: 1.0, charge: 1.0, σ: 4.0, ε: 1.0, hydrophobicity: !Lambda 0.5{extra}}}\n  \
              - {{name: B, mass: 1.0, charge: -1.0, σ: 6.0, ε: 1.0, hydrophobicity: !Lambda 0.5}}\n\
-             system:\n  energy:\n    - !Nonbonded\n      default: [{terms}]\n"
+             system:\n  energy:\n    - !Nonbonded\n      {pairs}\n"
         );
         let mut topology = faunus::topology::Topology::from_str_partial(&yaml)?;
         topology.finalize_atoms()?;
@@ -485,10 +564,7 @@ mod tests {
     fn spline_range_is_the_pair_range() {
         let matrix = pair_matrix("!AshbaughHatch {mixing: arithmetic, cutoff: 12.0}").unwrap();
         let splines = matrix.create_sr_splines(SplineConfig::default()).unwrap();
-        let (spline, exact) = (
-            splines.get(0, 1),
-            &matrix.nonbonded.get_potentials()[(0, 1)],
-        );
+        let (spline, exact) = (splines.get(0, 1), &matrix.pairs[(0, 1)]);
         assert_eq!(spline.r_max(), 12.0);
         let u = |p: &dyn IsotropicTwobodyEnergy, r: f64| p.isotropic_twobody_energy(r * r);
         assert_abs_diff_eq!(u(spline, 11.9), u(exact, 11.9), epsilon = 1e-6);
@@ -576,6 +652,155 @@ mod tests {
         for bad in [0.0, -1.0, f64::INFINITY, f64::NAN] {
             let result = pair_matrix("").unwrap().with_coulomb_cutoff(Some(bad));
             assert!(result.is_err(), "{bad} accepted");
+        }
+    }
+
+    const AH20: &str = "!AshbaughHatch {mixing: arithmetic, cutoff: 20.0}";
+
+    // Invariant I6: a bad α is an error naming the kind, never a panic.
+    #[test]
+    fn nonfinite_alpha_is_refused() {
+        for alpha in [".nan", ".inf", "true"] {
+            let err = pair_matrix_with(AH20, &format!("custom: {{alpha: {alpha}}}"))
+                .err()
+                .map(|e| format!("{e:#}"));
+            let err = err.unwrap_or_else(|| panic!("alpha {alpha} accepted"));
+            assert!(err.contains("\"A\"") && err.contains("alpha"), "{err}");
+        }
+        assert!(pair_matrix_with(AH20, "custom: {alpha: -3.0}").is_ok());
+        assert!(pair_matrix_with(AH20, "custom: {alpha: 40}").is_ok());
+    }
+
+    // Invariant I1: α never touches the Coulomb prefactors.
+    #[test]
+    fn alpha_keeps_coulomb() {
+        let plain = pair_matrix(AH20).unwrap();
+        let polar = pair_matrix_with(AH20, "custom: {alpha: 40.0}").unwrap();
+        assert!(plain.coulomb_params().prefactors.iter().all(|&p| p != 0.0));
+        assert_eq!(
+            polar.coulomb_params().prefactors,
+            plain.coulomb_params().prefactors
+        );
+        assert_eq!(polar.coulomb_params().kappa, plain.coulomb_params().kappa);
+    }
+
+    const ALPHA40: &str = "custom: {alpha: 40.0}";
+
+    /// Issue #100 closed form for A (q = 1, α = 40) facing B (q = −1), shifted at 20 Å.
+    fn polarization_ab(matrix: &PairMatrix, r: f64) -> f64 {
+        let to_kjmol = -f64::from(matrix.coulomb_params().prefactors[1]);
+        let kappa = f64::from(matrix.coulomb_params().kappa);
+        let w = |r: f64| {
+            let field = (1.0 + kappa * r) * (-kappa * r).exp() / (r * r);
+            -0.5 * to_kjmol * 40.0 * field * field
+        };
+        w(r) - w(20.0)
+    }
+
+    // Invariants I3 and I7: α changes no pair's range or overlap distance.
+    #[test]
+    fn alpha_keeps_ranges_and_overlap() {
+        let plain = pair_matrix(AH20).unwrap();
+        let polar = pair_matrix_with(AH20, ALPHA40).unwrap();
+        for (i, j) in itertools::iproduct!(0..2, 0..2) {
+            assert_eq!(polar.pairs[(i, j)].cutoff(), plain.pairs[(i, j)].cutoff());
+            assert_eq!(
+                polar.pairs[(i, j)].lower_cutoff(),
+                plain.pairs[(i, j)].lower_cutoff()
+            );
+        }
+        let (a, b) = (off_center(0), off_center(1));
+        let truncated = |m: PairMatrix| m.with_coulomb_cutoff(Some(15.0)).unwrap();
+        assert_eq!(
+            truncated(polar).reach(&a, &b),
+            truncated(plain).reach(&a, &b)
+        );
+    }
+
+    // Invariant I3: zero α is today's model, bit for bit.
+    #[test]
+    fn zero_alpha_changes_nothing() {
+        let plain = pair_matrix(AH20).unwrap();
+        let zero = pair_matrix_with(AH20, "custom: {alpha: 0.0}").unwrap();
+        for r in [3.0, 6.0, 12.0, 25.0] {
+            let (a, b) = (atom(Vector3::zeros(), 0), atom(Vector3::x() * r, 1));
+            assert_eq!(zero.sum_energy(&a, &b), plain.sum_energy(&a, &b), "r = {r}");
+        }
+    }
+
+    /// A polarizable pair's cut check, as a scan of `a` against `b` makes it.
+    fn cut_check(matrix: &PairMatrix, a: usize, b: usize) -> anyhow::Result<()> {
+        matrix.check_polarization_cut(&off_center(a), &off_center(b))
+    }
+
+    // Invariant I4: a polarizable pair with nothing to bound it is refused, not dropped.
+    #[test]
+    fn polarizable_pair_without_range_is_refused() {
+        let matrix = pair_matrix_with("", ALPHA40).unwrap();
+        let err = format!("{:#}", cut_check(&matrix, 0, 1).unwrap_err());
+        assert!(err.contains("\"A\"") && err.contains("alpha"), "{err}");
+    }
+
+    // Invariant I4: a cutoff too short for the polarization is refused, not cut.
+    #[test]
+    fn polarization_cut_beyond_budget_is_refused() {
+        let wca = "!WeeksChandlerAndersen {mixing: arithmetic}";
+        assert!(cut_check(&pair_matrix(wca).unwrap(), 0, 1).is_ok());
+        let matrix = pair_matrix_with(wca, ALPHA40).unwrap();
+        let err = format!("{:#}", cut_check(&matrix, 0, 1).unwrap_err());
+        assert!(
+            err.contains("\"A\"") && err.contains("alpha") && err.contains("kT"),
+            "{err}"
+        );
+        assert!(cut_check(&pair_matrix_with(AH20, ALPHA40).unwrap(), 0, 1).is_ok());
+    }
+
+    // Invariant I4: only pairs a scan evaluates are checked. A heterodimer of
+    // A against B never evaluates A–A, so its missing range can't refuse it.
+    #[test]
+    fn unevaluated_pairs_are_not_checked() {
+        let pairs = format!("default: []\n      replace:\n        [A, B]: [{AH20}]");
+        let matrix = nonbonded_matrix(&pairs, ALPHA40).unwrap();
+        assert!(cut_check(&matrix, 0, 1).is_ok());
+        assert!(cut_check(&matrix, 1, 0).is_ok());
+        assert!(cut_check(&matrix, 1, 1).is_ok(), "B has no alpha");
+        let err = format!("{:#}", cut_check(&matrix, 0, 0).unwrap_err());
+        assert!(err.contains("(\"A\", \"A\")"), "{err}");
+    }
+
+    // Invariant I5, exact path: SR + Yukawa + u_pol, for pairs and single atoms.
+    #[test]
+    fn alpha_adds_the_shifted_polarization_energy() {
+        let plain = pair_matrix(AH20).unwrap();
+        let polar = pair_matrix_with(AH20, ALPHA40).unwrap();
+        for r in [5.0, 8.0, 15.0] {
+            let (a, b) = (atom(Vector3::zeros(), 0), atom(Vector3::x() * r, 1));
+            let added = polar.sum_energy(&a, &b) - plain.sum_energy(&a, &b);
+            let expected = polarization_ab(&polar, r);
+            assert!(expected < 0.0);
+            assert_relative_eq!(added, expected, max_relative = 1e-5);
+            let pos = Vector3::x() * r;
+            let single = polar.energy_with_atom(&a, 1, &pos) - plain.energy_with_atom(&a, 1, &pos);
+            assert_relative_eq!(single, expected, max_relative = 1e-5);
+        }
+    }
+
+    // Invariant I5, spline path: tables carry the same u_pol as the exact pair.
+    #[test]
+    fn splines_carry_the_polarization() {
+        let polar = pair_matrix_with(AH20, ALPHA40).unwrap();
+        let plain = pair_matrix(AH20).unwrap();
+        let spline = |m: &PairMatrix| m.create_sr_splines(SplineConfig::default()).unwrap();
+        let (polar_s, plain_s) = (spline(&polar), spline(&plain));
+        let u = |p: &dyn IsotropicTwobodyEnergy, r: f64| p.isotropic_twobody_energy(r * r);
+        for r in [5.0, 8.0, 15.0, 19.5] {
+            let added = u(polar_s.get(0, 1), r) - u(plain_s.get(0, 1), r);
+            assert_abs_diff_eq!(added, polarization_ab(&polar, r), epsilon = 1e-5);
+            assert_abs_diff_eq!(
+                u(polar_s.get(0, 1), r),
+                u(&polar.pairs[(0, 1)], r),
+                epsilon = 1e-5
+            );
         }
     }
 

@@ -640,6 +640,60 @@ mod tests {
         assert!(!homo_dimer(other_chains));
     }
 
+    /// B₂ (Å³) of a cation (`PP`) and an anion (`NP`) under a topology whose atom
+    /// lines are `atoms`, scanned by `engine`.
+    fn ion_pair_b2(tag: &str, atoms: &str, engine: Engine) -> f64 {
+        let dir = std::env::temp_dir().join(format!("ion_b2_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let top = dir.join("topology.yaml");
+        let ah = "!AshbaughHatch {mixing: arithmetic, cutoff: 20.0}";
+        let nonbonded = format!("system:\n  energy:\n    - !Nonbonded\n      default: [{ah}]\n");
+        std::fs::write(&top, format!("atoms:\n{atoms}{nonbonded}")).unwrap();
+        let ions = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/soft-ions");
+        let (pp, np) = (ions.join("PP.xyz"), ions.join("NP.xyz"));
+        let mut req = PairScanRequest {
+            molecules: [Source::File(&pp), Source::File(&np)],
+            extras: ScanExtras {
+                topology: Some(&top),
+                ..Default::default()
+            },
+            ..request([&[], &[]])
+        };
+        (req.settings.rmin, req.settings.rmax, req.settings.dr) = (4.0, 30.0, 0.25);
+        let b2 = PairScan::prepare(req)
+            .and_then(|scan| scan.run(engine, None))
+            .map(|out| out.archive.virial.b2());
+        std::fs::remove_dir_all(&dir).unwrap();
+        b2.unwrap()
+    }
+
+    /// Issue #100: α adds ion–induced dipole attraction on top of Coulomb,
+    /// rather than switching Coulomb off.
+    #[test]
+    fn polarizability_keeps_coulomb_and_lowers_b2() {
+        let atoms = |q: f64, extra: &str| {
+            format!(
+                "  - {{name: PP, mass: 1.0, charge: {q}, sigma: 4.0, epsilon: 0.5, \
+                 hydrophobicity: !Lambda 0.0{extra}}}\n  \
+                 - {{name: NP, mass: 1.0, charge: {}, sigma: 4.0, epsilon: 0.5, \
+                 hydrophobicity: !Lambda 0.0}}\n",
+                -q
+            )
+        };
+        let polar = atoms(1.0, ", custom: {alpha: 40.0}");
+        let b2 = |tag, atoms: &str| ion_pair_b2(tag, atoms, Engine::Reference);
+        let (plain, with_alpha) = (b2("plain", &atoms(1.0, "")), b2("alpha", &polar));
+        let neutral = b2("neutral", &atoms(0.0, ", custom: {alpha: 40.0}"));
+        assert!(with_alpha < plain, "α = 40: {with_alpha}, α = 0: {plain}");
+        // Coulomb still dominates: far from the charges-off value.
+        assert!((with_alpha - neutral).abs() > 0.5 * (plain - neutral).abs());
+        approx::assert_relative_eq!(
+            ion_pair_b2("simd", &polar, Engine::Simd),
+            with_alpha,
+            max_relative = 1e-3
+        );
+    }
+
     /// The caller's flag is overwritten: a wrong one would mis-symmetrise the table.
     #[test]
     fn a_claimed_homo_dimer_is_checked() {
