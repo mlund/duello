@@ -24,7 +24,11 @@ const FORMAT: &str = "duello-session";
 /// Version 15: a scan may have its cosolute contact term already applied.
 /// Written only for such scans, so an older reader refuses them rather than
 /// show the merged table as the scan's own.
-pub const FORMAT_VERSION: u32 = 15;
+///
+/// Version 16: contact areas may be weighted per bead pair. Written only for
+/// such scans, so an older reader refuses them rather than show them as
+/// unweighted.
+pub const FORMAT_VERSION: u32 = 16;
 
 /// What every session is written as at least.
 const BASE: u32 = 13;
@@ -32,6 +36,8 @@ const BASE: u32 = 13;
 const NEUTRONS: u32 = 14;
 /// First version with an applied contact term.
 const APPLIED_CONTACT: u32 = 15;
+/// First version with weighted contact areas.
+const WEIGHTED_CONTACT: u32 = 16;
 
 /// What a session needs beyond [`BASE`], so it is written as the oldest
 /// version that holds it.
@@ -41,6 +47,8 @@ pub struct Needs {
     pub neutrons: bool,
     /// A scan with its contact term applied.
     pub applied_contact: bool,
+    /// A scan with weighted contact areas.
+    pub weighted_contact: bool,
 }
 
 impl Needs {
@@ -48,6 +56,7 @@ impl Needs {
         [
             (self.neutrons, NEUTRONS),
             (self.applied_contact, APPLIED_CONTACT),
+            (self.weighted_contact, WEIGHTED_CONTACT),
         ]
         .into_iter()
         .filter_map(|(needed, version)| needed.then_some(version))

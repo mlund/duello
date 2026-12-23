@@ -64,7 +64,7 @@ pub enum ContactWeight {
 }
 
 impl ContactWeight {
-    fn is_uniform(&self) -> bool {
+    pub(crate) fn is_uniform(&self) -> bool {
         *self == Self::Uniform
     }
 }
@@ -396,7 +396,11 @@ pub enum ScanContact {
     /// Areas on the scan's own table, for any (ε, C₃) at run time.
     Areas(Box<ContactTable>),
     /// Already in table, PMF and B₂₂; a further term would count twice.
-    Applied(CosoluteContact),
+    /// `weight` keeps the areas' weighting, which gives ε its meaning.
+    Applied {
+        cosolute: CosoluteContact,
+        weight: ContactWeight,
+    },
 }
 
 impl ScanContact {
@@ -407,9 +411,24 @@ impl ScanContact {
         }
     }
 
+    /// Whether its areas, or those of an applied term, are weighted per bead
+    /// pair.
+    pub fn is_weighted(&self) -> bool {
+        !self.weight().is_uniform()
+    }
+
+    /// The weighting of its areas or applied term; uniform if it has neither.
+    pub fn weight(&self) -> ContactWeight {
+        match self {
+            Self::None => ContactWeight::Uniform,
+            Self::Areas(table) => table.settings().weight,
+            Self::Applied { weight, .. } => *weight,
+        }
+    }
+
     pub fn applied(&self) -> Option<CosoluteContact> {
         match self {
-            Self::Applied(cosolute) => Some(*cosolute),
+            Self::Applied { cosolute, .. } => Some(*cosolute),
             _ => None,
         }
     }
@@ -742,7 +761,10 @@ impl ScanArchive {
             points,
             virial,
             topology_yaml: self.topology_yaml.clone(),
-            contact: ScanContact::Applied(cosolute),
+            contact: ScanContact::Applied {
+                cosolute,
+                weight: areas.settings().weight,
+            },
         })
     }
 
@@ -763,7 +785,7 @@ impl ScanArchive {
         }
         match &self.contact {
             ScanContact::Areas(table) => Ok(Some(table)),
-            ScanContact::Applied(applied) => Err(already_applied(*applied)),
+            ScanContact::Applied { cosolute, .. } => Err(already_applied(*cosolute)),
             ScanContact::None => {
                 anyhow::bail!("a cosolute contact term needs a scan made with --contact")
             }
@@ -1203,7 +1225,7 @@ pub(crate) mod thermodynamics_tests {
         let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
         let exported = with_area(50.0).with_contact(cosolute).unwrap();
         assert!(
-            matches!(exported.contact, ScanContact::Applied(c) if c == cosolute)
+            matches!(exported.contact, ScanContact::Applied { cosolute: c, .. } if c == cosolute)
         );
     }
 

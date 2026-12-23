@@ -4,7 +4,7 @@ use super::zipio::{Entry, Packing, Reader};
 use crate::archive::{
     CgBody, FreeSaltEstimate, ScanArchive, ScanBackend, ScanSettings, Session, StructureFile,
 };
-use crate::contact::{ContactSettings, ContactTable, CosoluteContact, ScanContact};
+use crate::contact::{ContactSettings, ContactTable, ContactWeight, CosoluteContact, ScanContact};
 use crate::dmc::DynamicRecord;
 use crate::nbody::{RunRecord, RunSpec};
 use crate::report::PmfPoint;
@@ -63,6 +63,9 @@ struct ScanJson {
     /// The cosolute term already in table, PMF and B₂; never with `contact`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<CosoluteContact>,
+    /// Weighting of the applied term's areas, so ε keeps its meaning.
+    #[serde(default, skip_serializing_if = "ContactWeight::is_uniform")]
+    applied_weight: ContactWeight,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +162,10 @@ pub fn scan_entries(scan: &ScanArchive) -> Result<Vec<Entry<'static>>> {
             reach: c.reach(),
         }),
         applied: scan.contact.applied(),
+        applied_weight: match scan.contact {
+            ScanContact::Applied { weight, .. } => weight,
+            _ => ContactWeight::Uniform,
+        },
     };
     let mut entries = vec![
         Entry::json(
@@ -217,7 +224,10 @@ pub fn read_scan(zip: &mut Reader) -> Result<ScanArchive> {
                 cosolute.is_active(),
                 "scan has an inactive contact term marked applied"
             );
-            ScanContact::Applied(cosolute)
+            ScanContact::Applied {
+                cosolute,
+                weight: json.applied_weight,
+            }
         }
         (None, None) => ScanContact::None,
     };
