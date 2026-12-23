@@ -388,6 +388,11 @@ enum Commands {
         /// for a cosolute term of more than half this, which the scan warns of
         #[arg(long, default_value_t = 20.0, requires = "contact")]
         contact_skip_above: f64,
+        /// Weight each contact pair by its beads' mean hydrophobicity λ
+        /// (`lambda`; CPU only), or not at all (`uniform`). With `lambda`,
+        /// `--contact-selection all` lets λ alone decide
+        #[arg(long, value_enum, default_value_t = duello::contact::ContactWeight::Uniform, requires = "contact")]
+        contact_weight: duello::contact::ContactWeight,
         #[command(flatten)]
         cg: CgArgs,
         /// Validate the input and stop before scanning (dry run; writes no files)
@@ -617,12 +622,14 @@ fn contact_settings(cmd: &Commands) -> Option<duello::contact::ContactSettings> 
             contact_probe,
             contact_ndiv,
             contact_skip_above,
+            contact_weight,
             ..
         } => Some(duello::contact::ContactSettings {
             selection: contact_selection.clone(),
             probe_radius: *contact_probe,
             max_ndiv: *contact_ndiv,
             skip_above: *contact_skip_above,
+            weight: *contact_weight,
         }),
         _ => None,
     }

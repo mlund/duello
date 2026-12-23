@@ -150,6 +150,39 @@ fn check_rejects_an_empty_contact_selection() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files written");
 }
 
+/// `--check` of a λ-weighted contact scan: `--contact-weight` needs
+/// `--contact`.
+fn lambda_check(dir: &Path, with_contact: bool) -> std::process::Output {
+    let xyz = example("calvados3/2CDS.xyz");
+    let mut cmd = duello(dir);
+    cmd.args(["scan", "--check", "-1"])
+        .arg(&xyz)
+        .arg("-2")
+        .arg(&xyz)
+        .arg("--top")
+        .arg(example("calvados3/topology.yaml"))
+        .args(["--rmin", "40", "--rmax", "44", "--dr", "2"])
+        .args(["--contact-weight", "lambda", "--savescan", "s.duello.zip"]);
+    if with_contact {
+        cmd.args(["--contact", "--contact-selection", "all"]);
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn check_contact_weight_needs_contact() {
+    let dir = workdir("char_check_weight");
+    let refused = lambda_check(&dir, false);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--contact"));
+    let accepted = lambda_check(&dir, true);
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+}
+
 /// An unknown test atom must fail `--check`, not just the real run.
 #[test]
 fn atom_scan_check_rejects_unknown_atom() {
