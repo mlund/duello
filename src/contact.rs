@@ -44,6 +44,29 @@ pub struct ContactSettings {
     /// Poses whose scan energy exceeds this (kT) get no contact area.
     #[serde(rename = "skip_above/kT", alias = "skip_above")]
     pub skip_above: f64,
+    /// How each selected pair's area is weighted. Uniform is left out of the
+    /// JSON, so unweighted settings read as they always have.
+    #[serde(skip_serializing_if = "ContactWeight::is_uniform")]
+    pub weight: ContactWeight,
+}
+
+/// Per-pair weight of a contact area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "lowercase")]
+pub enum ContactWeight {
+    /// Every selected pair counts by its area alone.
+    #[default]
+    Uniform,
+    /// A pair of beads i, j counts as (λ_i + λ_j)/2 times its area, with λ
+    /// the kind's `hydrophobicity: !Lambda`. Computed on the CPU only.
+    Lambda,
+}
+
+impl ContactWeight {
+    fn is_uniform(&self) -> bool {
+        *self == Self::Uniform
+    }
 }
 
 impl Default for ContactSettings {
@@ -53,6 +76,7 @@ impl Default for ContactSettings {
             probe_radius: 1.4,
             max_ndiv: 2,
             skip_above: 20.0,
+            weight: ContactWeight::Uniform,
         }
     }
 }
@@ -114,13 +138,16 @@ impl ContactSurface {
         };
         let mask =
             |s: &Structure| -> Vec<bool> { s.atom_ids.iter().map(|&k| selected[k]).collect() };
-        let body = TwoBody::new(
+        let mut body = TwoBody::new(
             &balls(ref_a),
             &balls(ref_b),
             &mask(ref_a),
             &mask(ref_b),
             settings.probe_radius,
         )?;
+        if settings.weight == ContactWeight::Lambda {
+            body = with_lambda(body, kinds, &selected, [ref_a, ref_b])?;
+        }
         let max_radius = ref_a
             .radii
             .iter()
@@ -148,6 +175,66 @@ impl ContactSurface {
     }
 }
 
+/// `body` with each selected pair weighted by its beads' mean λ.
+///
+/// # Errors
+/// If a selected kind present has no λ, or every selected λ is zero, which
+/// would make every area zero.
+fn with_lambda(
+    body: TwoBody,
+    kinds: &[AtomKind],
+    selected: &[bool],
+    [ref_a, ref_b]: [&Structure; 2],
+) -> Result<TwoBody> {
+    let (wa, wb) = (
+        lambda_weights(kinds, selected, ref_a)?,
+        lambda_weights(kinds, selected, ref_b)?,
+    );
+    anyhow::ensure!(
+        wa.iter().chain(&wb).any(|&w| w > 0.0),
+        "every selected bead has λ = 0, so every contact area would be zero"
+    );
+    Ok(body.with_weights(&wa, &wb)?)
+}
+
+/// Each bead's λ, or 0 where unselected: the mask already drops those.
+///
+/// # Errors
+/// If a selected kind has no λ, or a negative or non-finite one.
+fn lambda_weights(kinds: &[AtomKind], selected: &[bool], body: &Structure) -> Result<Vec<f64>> {
+    let lambda = |k: usize| {
+        if !selected[k] {
+            return Ok(0.0);
+        }
+        match kinds[k].lambda() {
+            Some(l) if l.is_finite() && l >= 0.0 => Ok(l),
+            Some(l) => anyhow::bail!(
+                "atom kind {} has hydrophobicity λ = {l}; a contact weight must be >= 0",
+                kinds[k].name()
+            ),
+            None => anyhow::bail!(
+                "atom kind {} has no hydrophobicity λ to weight its contact area",
+                kinds[k].name()
+            ),
+        }
+    };
+    body.atom_ids.iter().map(|&k| lambda(k)).collect()
+}
+
+/// `areas`, if each fits the table's f32 storage; a larger one would turn
+/// the term infinite without a word.
+///
+/// # Errors
+/// If an area is not finite as f32.
+fn storable(areas: Vec<f64>) -> Result<Vec<f64>> {
+    if let Some(a) = areas.iter().find(|&&a| !(a as f32).is_finite()) {
+        anyhow::bail!(
+            "contact area {a:e} Å² exceeds the table's f32 range; lower the contact weights"
+        );
+    }
+    Ok(areas)
+}
+
 /// `pose` as voronota-ltr's B-into-A placement: q_b·p + separation.
 fn rigid_pose(pose: &PoseParams) -> RigidPose {
     let q = pose.q_b().quaternion();
@@ -166,8 +253,12 @@ enum AreaEvaluator {
 }
 
 impl AreaEvaluator {
-    /// The GPU if an adapter exists, else the CPU.
+    /// The GPU if an adapter exists and the areas are unweighted, else the CPU.
     async fn new(surface: ContactSurface) -> Self {
+        if surface.body.is_weighted() {
+            log::info!("Weighted contact areas on the CPU");
+            return Self::Cpu(surface.body);
+        }
         let gpu = async {
             let ctx = GpuContext::new_async(Limits::Default).await?;
             Ok::<_, anyhow::Error>(GpuTwoBody::new(
@@ -413,7 +504,7 @@ impl ContactPass {
             .map(|&[i, j]| PoseParams::new(twist, r, omega, &dir(i), &dir(j)))
             .collect();
         let values = self.evaluator.areas(&poses).await?;
-        self.slab.extend(values);
+        self.slab.extend(storable(values)?);
         if self.slab.len() == req.pairs.len() {
             self.pass.submit(&self.slab)?;
             self.slab.clear();
@@ -803,9 +894,16 @@ mod tests {
     use super::*;
     use faunus::topology::Topology;
 
-    fn topology() -> Topology {
+    /// LEU and ILE carry λ; LYS has none.
+    pub(super) fn topology() -> Topology {
         let mut top = Topology::from_str_partial(
-            "atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n  - {name: LYS, mass: 1.0, sigma: 6.0}\n",
+            "atoms:
+  - {name: LEU, mass: 1.0, sigma: 6.0, hydrophobicity: !Lambda 0.6}
+  - {name: ILE, mass: 1.0, sigma: 6.0, hydrophobicity: !Lambda 0.9}
+  - {name: ONE, mass: 1.0, sigma: 6.0, hydrophobicity: !Lambda 1.0}
+  - {name: ALA, mass: 1.0, sigma: 6.0, hydrophobicity: !Lambda 0.0}
+  - {name: LYS, mass: 1.0, sigma: 6.0}
+",
         )
         .unwrap();
         top.finalize_atoms().unwrap();
@@ -814,14 +912,99 @@ mod tests {
 
     /// One bead each, at the mass centres.
     fn surface(kind_b: &str, selection: &str) -> Result<ContactSurface> {
-        let top = topology();
-        let bead =
-            |name: &str| Structure::from_xyz_str(&format!("1\n\n{name} 0 0 0\n"), top.atomkinds());
         let settings = ContactSettings {
             selection: selection.into(),
             ..Default::default()
         };
-        ContactSurface::new(&bead("LEU")?, &bead(kind_b)?, top.atomkinds(), &settings)
+        surface_with("LEU", kind_b, &settings)
+    }
+
+    fn surface_with(
+        kind_a: &str,
+        kind_b: &str,
+        settings: &ContactSettings,
+    ) -> Result<ContactSurface> {
+        let top = topology();
+        let bead =
+            |name: &str| Structure::from_xyz_str(&format!("1\n\n{name} 0 0 0\n"), top.atomkinds());
+        ContactSurface::new(&bead(kind_a)?, &bead(kind_b)?, top.atomkinds(), settings)
+    }
+
+    fn lambda_settings(selection: &str) -> ContactSettings {
+        ContactSettings {
+            selection: selection.into(),
+            weight: ContactWeight::Lambda,
+            ..Default::default()
+        }
+    }
+
+    // Invariant: uniform weighting, and λ = 1 everywhere, leave the area
+    // unchanged.
+    #[test]
+    fn uniform_and_unit_lambda_match_the_unweighted_area() {
+        let plain = surface("LEU", "hydrophobic").unwrap().area(&at(6.0));
+        let uniform = ContactSettings {
+            weight: ContactWeight::Uniform,
+            ..Default::default()
+        };
+        assert_eq!(
+            surface_with("LEU", "LEU", &uniform).unwrap().area(&at(6.0)),
+            plain
+        );
+        let one = surface_with("ONE", "ONE", &lambda_settings("all")).unwrap();
+        assert_eq!(one.area(&at(6.0)), plain);
+    }
+
+    // Invariant: every selected kind present needs a λ; unselected ones don't.
+    #[test]
+    fn missing_lambda_is_named_only_when_selected() {
+        let refused = surface_with("LEU", "LYS", &lambda_settings("all")).unwrap_err();
+        assert!(format!("{refused:#}").contains("LYS"), "{refused:#}");
+        let top = topology();
+        let leu = Structure::from_xyz_str("1\n\nLEU 0 0 0\n", top.atomkinds()).unwrap();
+        let leu_lys =
+            Structure::from_xyz_str("2\n\nLEU 0 0 0\nLYS 0 0 8\n", top.atomkinds()).unwrap();
+        let settings = lambda_settings("atomtype LEU");
+        assert!(ContactSurface::new(&leu, &leu_lys, top.atomkinds(), &settings).is_ok());
+    }
+
+    // Invariant: a negative λ is refused naming its kind, like a missing one.
+    #[test]
+    fn negative_lambda_is_named() {
+        let mut top = Topology::from_str_partial(
+            "atoms:\n  - {name: NEG, mass: 1.0, sigma: 6.0, hydrophobicity: !Lambda -0.2}\n",
+        )
+        .unwrap();
+        top.finalize_atoms().unwrap();
+        let s = Structure::from_xyz_str("1\n\nNEG 0 0 0\n", top.atomkinds()).unwrap();
+        let err =
+            ContactSurface::new(&s, &s, top.atomkinds(), &lambda_settings("all")).unwrap_err();
+        assert!(format!("{err:#}").contains("NEG"), "{err:#}");
+    }
+
+    // Invariant: settings without "weight" read as uniform; lambda round-trips.
+    #[test]
+    fn weight_reads_uniform_when_absent() {
+        let old: ContactSettings = serde_json::from_str(r#"{"selection": "all"}"#).unwrap();
+        assert_eq!(old.weight, ContactWeight::Uniform);
+        let json = serde_json::to_string(&lambda_settings("all")).unwrap();
+        let back: ContactSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.weight, ContactWeight::Lambda);
+    }
+
+    // Invariant: some selected bead has λ > 0, else every area is zero.
+    #[test]
+    fn all_zero_lambda_is_refused() {
+        let refused = surface_with("ALA", "ALA", &lambda_settings("hydrophobic")).unwrap_err();
+        assert!(format!("{refused:#}").contains("zero"), "{refused:#}");
+    }
+
+    /// LEU (λ 0.6) against ILE (λ 0.9): the pair counts at their mean, 0.75.
+    #[test]
+    fn lambda_weights_a_pair_by_its_mean() {
+        let plain = surface("ILE", "hydrophobic").unwrap().area(&at(6.0));
+        let weighted = surface_with("LEU", "ILE", &lambda_settings("hydrophobic")).unwrap();
+        assert!((weighted.area(&at(6.0)) - 0.75 * plain).abs() < 1e-12 * plain);
     }
 
     fn at(r: f64) -> PoseParams {
@@ -859,6 +1042,21 @@ mod tests {
         let message = format!("{:#}", refused.unwrap_err());
         assert!(message.contains("already applied"), "{message}");
         assert_eq!(scan.contact.applied(), Some(cosolute));
+    }
+
+    // Invariant: every stored area is finite in the table's f32, else the
+    // term would silently turn infinite downstream.
+    #[test]
+    fn area_beyond_f32_is_refused() {
+        let base = crate::archive::tests::archive().table;
+        let tabulate = |a: f64| {
+            let settings = ContactSettings::default();
+            ContactTable::tabulate(&base, every_pose(1), 0.0, settings, None, move |_| a)
+        };
+        let refused = tabulate(1e39).unwrap_err();
+        assert!(format!("{refused:#}").contains("f32"), "{refused:#}");
+        assert!(tabulate(f64::INFINITY).is_err());
+        assert!(tabulate(1e38).is_ok());
     }
 
     /// The cutoff must not drop a touching pair: just inside it the inflated
@@ -1004,7 +1202,9 @@ pub(crate) mod thermodynamics_tests {
     fn export_drops_areas_and_records_term() {
         let cosolute = CosoluteContact::new(0.02, 0.5).unwrap();
         let exported = with_area(50.0).with_contact(cosolute).unwrap();
-        assert!(matches!(exported.contact, ScanContact::Applied(c) if c == cosolute));
+        assert!(
+            matches!(exported.contact, ScanContact::Applied(c) if c == cosolute)
+        );
     }
 
     // Invariant I2: an active term on a baked scan fails on every path; off,
@@ -1244,5 +1444,23 @@ mod gpu_tests {
             let (c, g) = (f64::from(*c), f64::from(*g));
             assert!((g - c).abs() <= 1e-3 * c + 0.05, "GPU {g} vs CPU {c}");
         }
+    }
+
+    // Invariant: weighted areas never reach the GPU, which can't weight them.
+    #[test]
+    fn weighted_surface_evaluates_on_the_cpu() {
+        if GpuContext::new(Limits::Default).is_err() {
+            eprintln!("no GPU adapter: skipping GPU test");
+            return;
+        }
+        let top = super::tests::topology();
+        let body = cluster(&top);
+        let settings = ContactSettings {
+            weight: ContactWeight::Lambda,
+            ..Default::default()
+        };
+        let surface = ContactSurface::new(&body, &body, top.atomkinds(), &settings).unwrap();
+        let evaluator = pollster::block_on(AreaEvaluator::new(surface));
+        assert!(matches!(evaluator, AreaEvaluator::Cpu(_)));
     }
 }

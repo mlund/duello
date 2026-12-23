@@ -714,6 +714,7 @@ fn with_contact(on: &crate::Table6DAdaptive<f32>) -> ScanArchive {
         probe_radius: 2.0,
         max_ndiv: 1,
         skip_above: 30.0,
+        ..Default::default()
     };
     let table = ContactTable::tabulate(on, every_pose(1), 0.0, settings, None, |p| p.r() * 10.0);
     scan.contact = crate::contact::ScanContact::Areas(Box::new(table.unwrap()));
