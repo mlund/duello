@@ -654,6 +654,56 @@ fn bundles_without_neutrons_stay_version_13() {
     assert_eq!(version_of(&with_areas), 13);
 }
 
+// Invariant: unweighted contact areas write what older readers expect;
+// weighted ones need format 16, so older readers refuse rather than show
+// them as unweighted.
+#[test]
+fn only_weighted_contact_needs_format_16() {
+    use crate::contact::ContactWeight;
+    let uniform = Bundle {
+        scan: Some(with_contact(&archive().table)),
+        ..Default::default()
+    };
+    let zip = uniform.to_zip(&Extracts::default()).unwrap();
+    let scan = entry_json(&zip, canonical::SCAN);
+    let settings = &scan["contact"]["settings"];
+    assert!(
+        settings.is_object() && settings.get("weight").is_none(),
+        "{scan}"
+    );
+
+    let weighted = Bundle {
+        scan: Some(with_weighted_contact(
+            &archive().table,
+            ContactWeight::Lambda,
+        )),
+        ..Default::default()
+    };
+    assert_eq!(version_of(&weighted), 16);
+    let restored = round_trip(&weighted).scan.unwrap();
+    let settings = restored.contact.areas().unwrap().settings();
+    assert_eq!(settings.weight, ContactWeight::Lambda);
+}
+
+// Invariant: a baked weighted term keeps its weighting, so ε keeps its
+// meaning and older readers still refuse it.
+#[test]
+fn baked_weighted_contact_keeps_its_weight() {
+    use crate::contact::{ContactWeight, CosoluteContact};
+    let scan = with_weighted_contact(&archive().table, ContactWeight::Lambda);
+    let baked = scan
+        .with_contact(CosoluteContact::new(0.02, 1.0).unwrap())
+        .unwrap();
+    let bundle = Bundle {
+        scan: Some(baked),
+        ..Default::default()
+    };
+    assert_eq!(version_of(&bundle), 16);
+    let restored = round_trip(&bundle).scan.unwrap();
+    assert_eq!(restored.contact.weight(), ContactWeight::Lambda);
+    assert!(restored.contact.applied().is_some());
+}
+
 /// Format 13 has no radiation, so an X-ray run must not write one.
 #[test]
 fn xray_runs_write_no_radiation() {
@@ -707,6 +757,13 @@ fn format_11_legacy_exchange_archive_reads() {
 }
 
 fn with_contact(on: &crate::Table6DAdaptive<f32>) -> ScanArchive {
+    with_weighted_contact(on, crate::contact::ContactWeight::Uniform)
+}
+
+fn with_weighted_contact(
+    on: &crate::Table6DAdaptive<f32>,
+    weight: crate::contact::ContactWeight,
+) -> ScanArchive {
     use crate::contact::{every_pose, ContactSettings, ContactTable};
     let mut scan = archive();
     let settings = ContactSettings {
@@ -714,7 +771,7 @@ fn with_contact(on: &crate::Table6DAdaptive<f32>) -> ScanArchive {
         probe_radius: 2.0,
         max_ndiv: 1,
         skip_above: 30.0,
-        ..Default::default()
+        weight,
     };
     let table = ContactTable::tabulate(on, every_pose(1), 0.0, settings, None, |p| p.r() * 10.0);
     scan.contact = crate::contact::ScanContact::Areas(Box::new(table.unwrap()));

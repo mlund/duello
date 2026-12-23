@@ -167,6 +167,7 @@ impl BundleRef<'_> {
         let needs = manifest::Needs {
             neutrons: self.has_neutrons(),
             applied_contact: self.has_applied_scan(),
+            weighted_contact: self.has_weighted_contact(),
         };
         let manifest = Manifest::new(self.parts(), &now, needs);
         entries.insert(0, manifest.entry()?);
@@ -186,6 +187,10 @@ impl BundleRef<'_> {
 
     fn has_applied_scan(&self) -> bool {
         self.scan.is_some_and(|s| s.contact.applied().is_some())
+    }
+
+    fn has_weighted_contact(&self) -> bool {
+        self.scan.is_some_and(|s| s.contact.is_weighted())
     }
 
     /// A neutron run, or neutron settings for the next one.
