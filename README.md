@@ -205,7 +205,7 @@ duello scan \
 | `--contact-probe`        | 1.4           | Probe radius for the contact tessellation (angstrom)  |
 | `--contact-ndiv`         | 2             | Finest icosphere level for contact areas; finer scan levels interpolate |
 | `--contact-skip-above`   | 20            | Poses above this pair energy (kT) get no contact area |
-| `--contact-weight`       | uniform       | `lambda` weights each contact pair by its beads' mean hydrophobicity λ ([weighted area](#weighted-contact-area)); CPU only |
+| `--contact-weight`       | uniform       | `lambda` weights each contact pair by its beads' mean hydrophobicity λ ([weighted area](#weighted-contact-area)) |
 
 **PDB/CIF-only options:**
 
@@ -570,8 +570,7 @@ where $\lambda$ is the bead kind's `hydrophobicity: !Lambda` in the topology, as
 and $A_{ij}$ the contact area between bead $i$ of one protein and $j$ of the other. $\varepsilon$
 is then a free energy per unit of λ-weighted area (kJ·mol⁻¹·Å⁻²·M⁻¹). The selection still
 gates which pairs count, and every selected kind needs a λ; pass `--contact-selection all` to let
-λ alone set each bead's share. The GPU kernel sums unweighted areas, so weighted areas are
-computed on the CPU. Older duello and duello-web versions refuse sessions with weighted areas
+λ alone set each bead's share. Older duello and duello-web versions refuse sessions with weighted areas
 rather than misread them.
 
 ## Spline Grid

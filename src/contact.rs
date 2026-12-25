@@ -253,12 +253,8 @@ enum AreaEvaluator {
 }
 
 impl AreaEvaluator {
-    /// The GPU if an adapter exists and the areas are unweighted, else the CPU.
+    /// The GPU if an adapter exists, else the CPU.
     async fn new(surface: ContactSurface) -> Self {
-        if surface.body.is_weighted() {
-            log::info!("Weighted contact areas on the CPU");
-            return Self::Cpu(surface.body);
-        }
         let gpu = async {
             let ctx = GpuContext::new_async(Limits::Default).await?;
             Ok::<_, anyhow::Error>(GpuTwoBody::new(
@@ -1429,21 +1425,9 @@ mod gpu_tests {
         builder.build()
     }
 
-    // Invariant V7: the contact table is the same, to f32 rounding, whichever
-    // backend tabulated it.
-    #[test]
-    fn contact_table_cpu_vs_gpu_agree() {
-        let Ok(ctx) = GpuContext::new(Limits::Default) else {
-            eprintln!("no GPU adapter: skipping GPU test");
-            return;
-        };
-        let mut top = Topology::from_str_partial(
-            "atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n  - {name: LYS, mass: 1.0, sigma: 5.0}\n",
-        )
-        .unwrap();
-        top.finalize_atoms().unwrap();
-        let body = cluster(&top);
-        let settings = ContactSettings::default();
+    /// Tabulates `settings` on both backends and checks they agree.
+    fn assert_backends_agree(ctx: &GpuContext, top: &Topology, settings: ContactSettings) {
+        let body = cluster(top);
         let surface = ContactSurface::new(&body, &body, top.atomkinds(), &settings).unwrap();
         let base = base();
         let table = |evaluator| {
@@ -1468,9 +1452,38 @@ mod gpu_tests {
         }
     }
 
-    // Invariant: weighted areas never reach the GPU, which can't weight them.
+    // Invariant V7: the contact table is the same, to f32 rounding, whichever
+    // backend tabulated it.
     #[test]
-    fn weighted_surface_evaluates_on_the_cpu() {
+    fn contact_table_cpu_vs_gpu_agree() {
+        let Ok(ctx) = GpuContext::new(Limits::Default) else {
+            eprintln!("no GPU adapter: skipping GPU test");
+            return;
+        };
+        let mut top = Topology::from_str_partial(
+            "atoms:\n  - {name: LEU, mass: 1.0, sigma: 6.0}\n  - {name: LYS, mass: 1.0, sigma: 5.0}\n",
+        )
+        .unwrap();
+        top.finalize_atoms().unwrap();
+        assert_backends_agree(&ctx, &top, ContactSettings::default());
+    }
+
+    // Invariant V7 for λ-weighted areas.
+    #[test]
+    fn weighted_contact_table_cpu_vs_gpu_agree() {
+        let Ok(ctx) = GpuContext::new(Limits::Default) else {
+            eprintln!("no GPU adapter: skipping GPU test");
+            return;
+        };
+        let settings = ContactSettings {
+            weight: ContactWeight::Lambda,
+            ..Default::default()
+        };
+        assert_backends_agree(&ctx, &super::tests::topology(), settings);
+    }
+
+    #[test]
+    fn weighted_surface_evaluates_on_the_gpu() {
         if GpuContext::new(Limits::Default).is_err() {
             eprintln!("no GPU adapter: skipping GPU test");
             return;
@@ -1483,6 +1496,6 @@ mod gpu_tests {
         };
         let surface = ContactSurface::new(&body, &body, top.atomkinds(), &settings).unwrap();
         let evaluator = pollster::block_on(AreaEvaluator::new(surface));
-        assert!(matches!(evaluator, AreaEvaluator::Cpu(_)));
+        assert!(matches!(evaluator, AreaEvaluator::Gpu(_)));
     }
 }
